@@ -18,6 +18,9 @@
 #include "firmware.h"
 #include "gxf.h"
 #include "heapblock.h"
+#ifdef AURA_J715_SMOKE
+#include "hv/windows/hv_j715_smoke.h"
+#endif
 #include "t8152_board.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -586,6 +589,9 @@ void aura_main(void)
 #endif
 #endif
 
+#ifdef AURA_J715_SMOKE
+    hv_j715_smoke_run();
+#endif
     cpufreq_fixup();
 #endif
 

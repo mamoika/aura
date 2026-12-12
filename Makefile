@@ -97,6 +97,31 @@ CFG :=
 ifeq ($(WINDOWS),1)
 CFG += AURA_WINDOWS
 endif
+ifeq ($(WINDOWS_PROXY_ONLY),1)
+ifneq ($(WINDOWS),1)
+$(error WINDOWS_PROXY_ONLY=1 requires WINDOWS=1)
+endif
+ifneq ($(filter 1,$(ESP_STAGE2) $(SPTM_VIRT)),)
+$(error WINDOWS_PROXY_ONLY=1 is for the host-driven Windows resident)
+endif
+CFG += AURA_WINDOWS_PROXY_ONLY
+endif
+# Keep the ESP winmu= path while removing the Linux handoff from this image.
+ifeq ($(WINDOWS_NO_LINUX),1)
+ifneq ($(WINDOWS)$(ESP_STAGE2),11)
+$(error WINDOWS_NO_LINUX=1 requires WINDOWS=1 and ESP_STAGE2=1)
+endif
+CFG += AURA_WINDOWS_NO_LINUX
+endif
+ifeq ($(J715_SMOKE),1)
+ifneq ($(WINDOWS)$(WINDOWS_PROXY_ONLY),11)
+$(error J715_SMOKE=1 requires WINDOWS=1 and WINDOWS_PROXY_ONLY=1)
+endif
+ifneq ($(filter 1,$(CHAINLOADING) $(BRINGUP)),)
+$(error J715_SMOKE=1 requires a self-contained Stage 1 with normal CPU initialization)
+endif
+CFG += AURA_J715_SMOKE
+endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
 endif
@@ -316,6 +341,10 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv_logstrip.o windows_gpu_fw.o \
 	mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o input_ptp.o input_haptics.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
+endif
+
+ifeq ($(J715_SMOKE),1)
+HV_OBJECTS += hv/windows/hv_j715_smoke.o hv/windows/hv_j715_smoke_guest.o
 endif
 
 OBJECTS := \

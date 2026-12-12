@@ -619,6 +619,12 @@ int payload_run(void)
         return ret;
     }
 
+#if defined(AURA_WINDOWS_PROXY_ONLY) || defined(AURA_WINDOWS_NO_LINUX)
+    if (boot_spec || kernel || fdt) {
+        printf("Payload: Linux handoff is unavailable in this Windows build\n");
+        next_stage.entry = NULL;
+    }
+#else
     if (boot_spec) {
         cpufreq_payload_boost(true);
         int ret = boot_storage_load(boot_spec, &kernel, &fdt);
@@ -737,6 +743,7 @@ int payload_run(void)
     } else if (!kernel && fdt) {
         printf("ERROR: Devicetree found but no kernel.\n");
     }
+#endif
 
     return -1;
 }

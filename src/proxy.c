@@ -461,6 +461,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
             free((void *)request->args[0]);
             break;
 
+#if !defined(AURA_WINDOWS_PROXY_ONLY) && !defined(AURA_WINDOWS_NO_LINUX)
         case P_KBOOT_BOOT:
 #ifdef SPTM_VIRT
             /* The Linux kboot/DT/GPU/PCIe tree is gated out of SPTM_VIRT builds (see
@@ -493,6 +494,7 @@ int proxy_process(ProxyRequest *request, ProxyReply *reply)
                 return 1;
             reply->status = S_ERROR;
             break;
+#endif
 
         case P_PMGR_POWER_ENABLE:
             reply->retval = pmgr_power_enable(request->args[0]);
