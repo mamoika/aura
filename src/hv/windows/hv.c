@@ -28,6 +28,9 @@
 #include "hv_sw_vel2.h"
 #include "hv_power.h"
 #include "hv_scanout.h"
+#ifdef AURA_J715_MU_SMOKE
+#include "hv_j715_mu_smoke.h"
+#endif
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -3081,6 +3084,12 @@ void hv_tick(struct exc_info *ctx)
      * apart next time.  A no-op on other chips.
      */
     hv_wdt_pet();
+#ifdef AURA_J715_MU_SMOKE
+    if (hv_j715_mu_smoke_checkpoint_done()) {
+        hv_windows_request_exit(1);
+        return;
+    }
+#endif
     if (smp_id() != hv_tick_cpu_last) {
         /* SError A/B: the arm is in the log, with the time of each handover. */
         printf("HV: host tick now on CPU %d (requested %d, boot CPU %d)\n", smp_id(),

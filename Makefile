@@ -117,10 +117,19 @@ ifeq ($(J715_SMOKE),1)
 ifneq ($(WINDOWS)$(WINDOWS_PROXY_ONLY),11)
 $(error J715_SMOKE=1 requires WINDOWS=1 and WINDOWS_PROXY_ONLY=1)
 endif
-ifneq ($(filter 1,$(CHAINLOADING) $(BRINGUP)),)
+ifneq ($(filter 1,$(CHAINLOADING) $(BRINGUP) $(J715_MU_SMOKE)),)
 $(error J715_SMOKE=1 requires a self-contained Stage 1 with normal CPU initialization)
 endif
 CFG += AURA_J715_SMOKE
+endif
+ifeq ($(J715_MU_SMOKE),1)
+ifneq ($(WINDOWS)$(WINDOWS_PROXY_ONLY),11)
+$(error J715_MU_SMOKE=1 requires WINDOWS=1 and WINDOWS_PROXY_ONLY=1)
+endif
+ifneq ($(filter 1,$(CHAINLOADING) $(BRINGUP) $(J715_SMOKE)),)
+$(error J715_MU_SMOKE=1 requires a self-contained Stage 1 and is mutually exclusive with J715_SMOKE=1)
+endif
+CFG += AURA_J715_MU_SMOKE
 endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
@@ -345,6 +354,9 @@ endif
 
 ifeq ($(J715_SMOKE),1)
 HV_OBJECTS += hv/windows/hv_j715_smoke.o hv/windows/hv_j715_smoke_guest.o
+endif
+ifeq ($(J715_MU_SMOKE),1)
+HV_OBJECTS += hv/windows/hv_j715_mu_smoke.o
 endif
 
 OBJECTS := \
