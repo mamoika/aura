@@ -91,10 +91,20 @@ def main():
     )
     parser.add_argument("--ramdisk-header", type=Path, help="NTASIRDK version 2 header")
     parser.add_argument("--ramdisk", type=Path, help="WinPE disk image")
+    parser.add_argument(
+        "--nvme-winpe",
+        action="store_true",
+        help="Stage-1 WinPE image without embedded RAM disk (loads J715WINPE from NVMe)",
+    )
     args = parser.parse_args()
-    winpe = args.ramdisk is not None
-    if winpe != (args.ramdisk_header is not None) or (winpe and args.mode != "dxe"):
-        parser.error("WinPE requires --mode dxe, --ramdisk-header and --ramdisk")
+    appended_winpe = args.ramdisk is not None
+    if appended_winpe != (args.ramdisk_header is not None):
+        parser.error("Embedded WinPE requires both --ramdisk-header and --ramdisk")
+    if appended_winpe and args.nvme_winpe:
+        parser.error("--nvme-winpe cannot be combined with --ramdisk")
+    winpe = appended_winpe or args.nvme_winpe
+    if winpe and args.mode != "dxe":
+        parser.error("WinPE requires --mode dxe")
 
     raw = args.aura_raw.read_bytes()
     if raw[LOAD_HEADER_OFFSET : LOAD_HEADER_OFFSET + 8] != LOAD_HEADER_MAGIC:
@@ -114,7 +124,7 @@ def main():
         with tmp_path.open("wb") as tmp:
             tmp.write(raw)
             tmp.write(record)
-            if winpe:
+            if appended_winpe:
                 append_ramdisk(tmp, args.ramdisk_header, args.ramdisk)
         subprocess.run(
             [sys.executable, str(macho_tool), str(tmp_path), str(args.output_macho)],

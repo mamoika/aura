@@ -29,8 +29,10 @@
 #include "heapblock.h"
 #include "hv.h"
 #include "iodev.h"
+#include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
+#include "nvme.h"
 #include "smp.h"
 #include "soc.h"
 #include "string.h"
@@ -282,6 +284,137 @@ static u64 appended_disk_size(const u8 *disk, u64 available)
         return 0;
     return header_size + image_size;
 }
+
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+static bool gpt_name_is_j715winpe(const u8 *utf16)
+{
+    static const char want[] = "J715WINPE";
+    for (size_t i = 0; i < sizeof(want) - 1; i++) {
+        if (utf16[i * 2] != (u8)want[i] || utf16[i * 2 + 1] != 0)
+            return false;
+    }
+    return utf16[(sizeof(want) - 1) * 2] == 0 && utf16[(sizeof(want) - 1) * 2 + 1] == 0;
+}
+
+static bool load_winpe_from_nvme(u8 *dst, u64 max_bytes, u64 *out_size)
+{
+    const u32 nsid = 1;
+    const u32 blk = 4096;
+    u8 *sec = memalign(blk, blk);
+    u8 *bounce = memalign(blk, (size_t)NVME_MAX_READ_BLOCKS * blk);
+    if (!sec || !bounce) {
+        free(sec);
+        free(bounce);
+        printf("J715 NVMe: failed to allocate DMA buffers\n");
+        return false;
+    }
+
+    bool ok = false;
+    u64 t0 = DXE_NOW();
+    if (!nvme_init()) {
+        printf("J715 NVMe: nvme_init() failed\n");
+        goto out_free;
+    }
+
+    if (!nvme_read(nsid, 1, sec) || memcmp(sec, "EFI PART", 8) != 0) {
+        printf("J715 NVMe: GPT header missing at LBA 1\n");
+        goto out_shutdown;
+    }
+    u64 part_lba = 0;
+    u32 num_parts = 0, ent_size = 0;
+    memcpy(&part_lba, sec + 72, sizeof(part_lba));
+    memcpy(&num_parts, sec + 80, sizeof(num_parts));
+    memcpy(&ent_size, sec + 84, sizeof(ent_size));
+    if (ent_size < 128 || ent_size > blk || (blk % ent_size) != 0 || !num_parts || num_parts > 256) {
+        printf("J715 NVMe: unsupported GPT geometry (lba=%lu n=%u esz=%u)\n", part_lba, num_parts,
+               ent_size);
+        goto out_shutdown;
+    }
+
+    u64 found_first = 0, found_last = 0;
+    u8 *hdr = memalign(blk, blk);
+    if (!hdr)
+        goto out_shutdown;
+    u32 per_blk = blk / ent_size;
+    u32 ent_blks = (num_parts + per_blk - 1) / per_blk;
+    for (u32 b = 0; b < ent_blks && !found_first; b++) {
+        if (!nvme_read(nsid, part_lba + b, sec))
+            break;
+        for (u32 i = 0; i < per_blk && b * per_blk + i < num_parts; i++) {
+            const u8 *e = sec + i * ent_size;
+            u64 type_lo = 0, type_hi = 0, first = 0, last = 0;
+            memcpy(&type_lo, e, 8);
+            memcpy(&type_hi, e + 8, 8);
+            memcpy(&first, e + 32, 8);
+            memcpy(&last, e + 40, 8);
+            if ((!type_lo && !type_hi) || !first || last < first)
+                continue;
+            if (gpt_name_is_j715winpe(e + 56)) {
+                found_first = first;
+                found_last = last;
+                break;
+            }
+            u64 pbytes = (last - first + 1) * (u64)blk;
+            if (pbytes >= DXE_RDK_HEADER_SIZE && nvme_read(nsid, first, hdr) &&
+                appended_disk_size(hdr, pbytes < max_bytes ? pbytes : max_bytes)) {
+                found_first = first;
+                found_last = last;
+                break;
+            }
+        }
+    }
+    free(hdr);
+
+    if (!found_first) {
+        printf("J715 NVMe: no GPT partition with NTASIRDK v2 header found on disk0\n");
+        goto out_shutdown;
+    }
+
+    u64 part_bytes = (found_last - found_first + 1) * (u64)blk;
+    if (!nvme_read(nsid, found_first, sec)) {
+        printf("J715 NVMe: failed to read NTASIRDK header at LBA %lu\n", found_first);
+        goto out_shutdown;
+    }
+    u64 total_size = appended_disk_size(sec, part_bytes < max_bytes ? part_bytes : max_bytes);
+    if (!total_size) {
+        printf("J715 NVMe: J715WINPE at LBA %lu..%lu lacks valid NTASIRDK v2 header\n", found_first,
+               found_last);
+        goto out_shutdown;
+    }
+
+    u64 total_blks = (total_size + blk - 1) / blk;
+    printf("J715 NVMe: loading J715WINPE (%lu MiB, %lu blocks at LBA %lu)...\n", total_size >> 20,
+           total_blks, found_first);
+    u64 done = 0;
+    while (done < total_blks) {
+        u32 chunk = (u32)((total_blks - done > NVME_MAX_READ_BLOCKS) ? NVME_MAX_READ_BLOCKS
+                                                                     : (total_blks - done));
+        if (!nvme_read_blocks(nsid, found_first + done, bounce, chunk)) {
+            printf("J715 NVMe: read failed at LBA %lu (chunk=%u)\n", found_first + done, chunk);
+            goto out_shutdown;
+        }
+        u64 copy_bytes = (u64)chunk * blk;
+        u64 offset = done * blk;
+        if (offset + copy_bytes > total_size)
+            copy_bytes = total_size - offset;
+        memcpy(dst + offset, bounce, copy_bytes);
+        done += chunk;
+    }
+
+    dc_civac_range(dst, total_size);
+    u64 ms = (DXE_NOW() - t0) * 1000 / DXE_FREQ();
+    printf("J715 NVMe: loaded %lu MiB in %lu ms\n", total_size >> 20, ms);
+    *out_size = total_size;
+    ok = true;
+
+out_shutdown:
+    nvme_shutdown();
+out_free:
+    free(bounce);
+    free(sec);
+    return ok;
+}
+#endif
 
 static bool ranges_overlap(u64 a_base, u64 a_size, u64 b_base, u64 b_size)
 {
@@ -911,10 +1044,16 @@ void hv_j715_mu_dxe_smoke_run(void)
     u64 src_adt = src_ba + DXE_PAGE;
     const u8 *ramdisk = payload_ptr + sizeof(hdr) + hdr.gz_size;
     u64 disk_size = 0;
+    bool nvme_winpe = false;
     if (winpe) {
         u64 available = kdata_top - (payload_pa + sizeof(hdr) + hdr.gz_size);
         disk_size = appended_disk_size(ramdisk, available);
-        if (!disk_size || ram_start + ram_size < DXE_GUEST_BASE + dxe_guest_size)
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+        /* Stage-1 Mach-O has no appended NTASIRDK (iBoot places ADT/alignment before kdata_top). */
+        if (!disk_size && (available < 8 || memcmp(ramdisk, "NTASIRDK", 8) != 0))
+            nvme_winpe = true;
+#endif
+        if ((!disk_size && !nvme_winpe) || ram_start + ram_size < DXE_GUEST_BASE + dxe_guest_size)
             dxe_finish("FAIL (invalid WinPE RAM disk or guest window)", false);
     }
 
@@ -990,6 +1129,15 @@ void hv_j715_mu_dxe_smoke_run(void)
         dc_civac_range(disk_ptr, disk_size);
         printf("J715 WinPE: staged NTASIRDK at 0x%lx (0x%lx bytes)\n",
                (u64)(fd_pa + DXE_FD_RESERVATION), disk_size);
+    } else if (nvme_winpe) {
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+        u8 *disk_ptr = DXE_PHYS_PTR(fd_pa + DXE_FD_RESERVATION);
+        u64 max_rdk = (DXE_GUEST_BASE + dxe_guest_size) - (fd_pa + DXE_FD_RESERVATION);
+        if (!load_winpe_from_nvme(disk_ptr, max_rdk, &disk_size))
+            dxe_finish("FAIL (NVMe J715WINPE load)", false);
+        printf("J715 WinPE: staged NVMe NTASIRDK at 0x%lx (0x%lx bytes)\n",
+               (u64)(fd_pa + DXE_FD_RESERVATION), disk_size);
+#endif
     }
 
     struct boot_args *guest_ba = DXE_PHYS_PTR(src_ba);
