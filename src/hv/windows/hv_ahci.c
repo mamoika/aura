@@ -795,6 +795,37 @@ u64 hv_ahci_commands(void)
     return __atomic_load_n(&model.stats.commands, __ATOMIC_RELAXED);
 }
 
+void hv_ahci_diag(struct hv_ahci_diag_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!attached)
+        return;
+    out->commands = __atomic_load_n(&model.stats.commands, __ATOMIC_RELAXED);
+    out->errors = __atomic_load_n(&model.stats.errors, __ATOMIC_RELAXED);
+    out->fatal = __atomic_load_n(&model.stats.fatal, __ATOMIC_RELAXED);
+    out->ghc = model.ghc;
+    out->pxis = model.pxis;
+    out->pxcmd = model.cmd;
+    out->tfd = model.tfd;
+    out->serr = model.serr;
+    out->ci = model.ci;
+    out->halted = model.halted;
+    out->irq_line = model.line;
+    struct ahci_trace c;
+    hv_fatal_read(&trace_command.seq, &trace_command, &c, sizeof(c));
+    if (c.cntpct) {
+        out->last_ata = c.fis[2];
+        out->last_lba = (u64)c.fis[4] | (u64)c.fis[5] << 8 | (u64)c.fis[6] << 16 |
+                        (u64)c.fis[8] << 24 | (u64)c.fis[9] << 32 | (u64)c.fis[10] << 40;
+        out->last_count = (u32)c.fis[12] | (u32)c.fis[13] << 8;
+        u64 first = c.spans > TRACE_SPANS ? c.spans - TRACE_SPANS : 0;
+        for (u64 i = first; i < c.spans; i++) {
+            if (!c.span[i % TRACE_SPANS].ok)
+                out->last_span_bad = true;
+        }
+    }
+}
+
 int hv_ahci_attach_j715_ram(u64 guest_lo, u64 guest_size, u64 backing_pa, u64 backing_bytes)
 {
     if (attached || entered || !guest_size || backing_bytes < HV_AHCI_MIN_DISK ||
@@ -829,6 +860,51 @@ int hv_ahci_attach_j715_ram(u64 guest_lo, u64 guest_size, u64 backing_pa, u64 ba
     attached = true;
     printf("HV: J715 AHCI: attached %lu MiB RAM disk at 0x%lx; ABAR 0x%lx hooked, SPI %u\n",
            backing_bytes >> 20, backing_pa, HV_AHCI_ABAR, HV_AHCI_INTID);
+    return 0;
+}
+
+int hv_ahci_attach_j715_nvme(u64 guest_lo, u64 guest_size, const void *nvme_req)
+{
+    u64 sectors = 0;
+
+    if (attached || entered || !guest_size || !nvme_req)
+        return -1;
+    if (hv_ahci_nvme_attach((u64)(uintptr_t)nvme_req, true, guest_lo, guest_lo + guest_size,
+                            &sectors) < 0)
+        return -1;
+    ahci_enabled = true;
+    ram_lo = guest_lo;
+    ram_hi = guest_lo + guest_size;
+    desc = NULL;
+    bool ro = hv_ahci_nvme_read_only();
+    env = (struct ahci_env){.guest_span = env_span,
+                            .read = env_nvme_read,
+                            .write = env_nvme_write,
+                            .flush = ahci_nvme_flush,
+                            .irq_level = env_irq,
+                            .log = env_log,
+                            .opaque = hv_ahci_nvme_backend(),
+                            .sectors = sectors,
+                            .command = env_command,
+                            .begin = ahci_nvme_begin,
+                            .end = ahci_nvme_end,
+                            .phys_log2 = 3,
+                            .read_only = ro,
+                            .serial = "AURA-J715-NVME000001",
+                            .firmware = "D5.0",
+                            .model_name = "Aura J715 NVMe disk"};
+    ahci_model_init(&model, &env);
+    if (hv_map_hook(HV_AHCI_ABAR, hv_ahci_mmio, HV_AHCI_ABAR_SIZE) < 0) {
+        hv_ahci_nvme_close("J715 ABAR hook refused");
+        ahci_enabled = false;
+        return -1;
+    }
+    attached = true;
+    nvme_mode = true;
+    printf("HV: J715 AHCI: attached fenced NVMe disk (%lu sectors / %lu GiB, %s); ABAR 0x%lx "
+           "hooked, SPI %u\n",
+           sectors, (sectors * AHCI_MODEL_SECTOR) >> 30, ro ? "RO" : "RW", HV_AHCI_ABAR,
+           HV_AHCI_INTID);
     return 0;
 }
 

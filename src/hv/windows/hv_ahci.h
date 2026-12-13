@@ -161,6 +161,27 @@ void hv_ahci_report(void);
 /* G5b status block: commands so far this session (a relaxed read, no lock). */
 u64 hv_ahci_commands(void);
 
+struct hv_ahci_diag_info {
+    u64 commands;
+    u64 errors;
+    u64 fatal;
+    u64 last_lba;
+    u32 last_count;
+    u8 last_ata;
+    bool last_span_bad;
+    u32 ghc;
+    u32 pxis;
+    u32 pxcmd;
+    u32 tfd;
+    u32 serr;
+    u32 ci;
+    bool halted;
+    bool irq_line;
+};
+void hv_ahci_diag(struct hv_ahci_diag_info *out);
+int hv_ahci_attach_j715_ram(u64 guest_lo, u64 guest_size, u64 backing_pa, u64 backing_bytes);
+int hv_ahci_attach_j715_nvme(u64 guest_lo, u64 guest_size, const void *nvme_req);
+
 /*
  * The fatal report's AHCI part (hv_fatal.c): the access being handled now or last, and the
  * last command with its guest spans.  Takes no lock; prints nothing before attach.

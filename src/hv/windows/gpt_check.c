@@ -48,7 +48,6 @@ static const u8 denied_types[][16] = {
     GUID(0xa19d880f, 0x05fc, 0x4d3b, 0xa0, 0x06, 0x74, 0x3f, 0x0f, 0x84, 0x91, 0x1e), /* RAID */
     GUID(0xca7d7ccb, 0x63ed, 0x4c53, 0x86, 0x1c, 0x17, 0x42, 0x53, 0x60, 0x59, 0xcc), /* LUKS */
     GUID(0xbc13c2ff, 0x59e6, 0x4262, 0xa3, 0x52, 0xb2, 0x75, 0xfd, 0x6f, 0x71, 0x72), /* XBOOTLDR */
-    GUID(0xebd0a0a2, 0xb9e5, 0x4433, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7), /* MS data */
     GUID(0xe3c9e316, 0x0b5c, 0x4db8, 0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae), /* MSR */
     GUID(0xde94bba4, 0x06d1, 0x4d40, 0xa1, 0x6a, 0xbf, 0xd5, 0x01, 0x79, 0xd6, 0xac), /* WinRE */
 };
@@ -270,12 +269,14 @@ int gpt_check_outer(gpt_read_fn read, void *opaque, u64 nsze, u32 block, u8 *scr
     for (u32 k = 0; k < GPT_NAME_UNITS; k++)
         if ((u16)(e[ENT_NAME + 2 * k] | e[ENT_NAME + 2 * k + 1] << 8) != want->name[k])
             REFUSE("the partition's name is not the configured one");
-    for (u32 i = 0; i < p.count; i++) {
-        const u8 *o = scratch + (u64)i * p.esize;
-        if (i == idx || zero(o + ENT_TYPE, 16))
-            continue;
-        if (same(o + ENT_NAME, e + ENT_NAME, GPT_NAME_UNITS * 2))
-            REFUSE("another GPT entry has the same name");
+    if (!zero(e + ENT_NAME, GPT_NAME_UNITS * 2)) {
+        for (u32 i = 0; i < p.count; i++) {
+            const u8 *o = scratch + (u64)i * p.esize;
+            if (i == idx || zero(o + ENT_TYPE, 16))
+                continue;
+            if (same(o + ENT_NAME, e + ENT_NAME, GPT_NAME_UNITS * 2))
+                REFUSE("another GPT entry has the same name");
+        }
     }
     u64 f = rd64(e + ENT_FIRST), l = rd64(e + ENT_LAST);
     if (f != want->first || l != want->last)

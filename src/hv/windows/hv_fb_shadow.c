@@ -54,6 +54,7 @@ static bool hv_fb_source_cached;
 static u32 *hv_fb_scanout;
 static u32 hv_fb_stride_px;
 static u32 hv_fb_height;
+bool hv_fb_reserve_overlay = true;
 static u64 hv_fb_cursor; /* lines converted since start; the line is cursor % height */
 static u32 hv_fb_lines;
 static u64 hv_fb_report_next;
@@ -488,7 +489,11 @@ void hv_fb_convert_slice(u32 lines)
      * earlier work is taken before the record opens, and one from these scanout stores while
      * it still says "in progress". */
     hv_fatal_fb_begin(start, end);
-    for (u32 y = start; y < end; y++) {
+    u32 copy_end = (__atomic_load_n(&hv_fb_reserve_overlay, __ATOMIC_RELAXED) &&
+                    hv_fb_height > 112 && end > hv_fb_height - 112)
+                       ? (hv_fb_height - 112)
+                       : end;
+    for (u32 y = start; y < copy_end; y++) {
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
         u32 *dst = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
         u32 x = 0;

@@ -46,6 +46,7 @@ static volatile bool closing;
 static bool force_reset;
 /* A close shut the controller down without the lock: that CPU may still touch the queues. */
 static bool closed_without_lock;
+const char *hv_ahci_nvme_last_error = "early";
 
 /*
  * Activity record for the fatal report (hv_fatal.h seqlock): the backend's last NVMe command,
@@ -244,7 +245,8 @@ int hv_ahci_nvme_attach(u64 req_addr, bool have_ram, u64 ram_lo, u64 ram_hi, u64
         return -1;
     }
     if (have_ram && !pool_reserved) {
-        if (hv_t8152_reserve_carrier((u64)pool, (u64)pool + POOL_ALLOC,
+        if (chip_id == T8152 &&
+            hv_t8152_reserve_carrier((u64)pool, (u64)pool + POOL_ALLOC,
                                      "AHCI NVMe bounce pool (D5)") < 0)
             return -1;
         pool_reserved = true;
@@ -313,7 +315,8 @@ int hv_ahci_nvme_attach(u64 req_addr, bool have_ram, u64 ram_lo, u64 ram_hi, u64
 
     /* J804 Touch ID: locate and validate the APFS xART .gl extent in iSC before arming
      * the AHCI partition fence (read-only by default, separate narrow xART fence). */
-    hv_sep_j804_discover_xart_nvme(gpt_read, NULL, nsze, pool + 2 * AHCI_NVME_WINDOW);
+    if (chip_id == T8152)
+        hv_sep_j804_discover_xart_nvme(gpt_read, NULL, nsze, pool + 2 * AHCI_NVME_WINDOW);
 
     /* From here no read or write can leave the partition (guard 2). */
     nvme_set_fence(NSID, found_first, found_last);
@@ -374,6 +377,7 @@ int hv_ahci_nvme_attach(u64 req_addr, bool have_ram, u64 ram_lo, u64 ram_hi, u64
     return 0;
 
 refuse:
+    hv_ahci_nvme_last_error = why ? why : "refuse";
     printf("HV: T8152: AHCI NVMe: attach refused: %s\n", why);
     refuse_shutdown();
     nvme_lock_release();
