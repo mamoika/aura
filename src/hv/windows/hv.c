@@ -31,6 +31,9 @@
 #ifdef AURA_J715_MU_SMOKE
 #include "hv_j715_mu_smoke.h"
 #endif
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv_j715_mu_dxe_smoke.h"
+#endif
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -321,7 +324,11 @@ void hv_kick_cpu(int cpu)
  */
 void hv_safe_reset(const char *why)
 {
-    if (hv_standalone_mu_active()) {
+    bool show_panel = hv_standalone_mu_active();
+#ifdef AURA_J715_MU_DXE_SMOKE
+    show_panel = show_panel || hv_j715_mu_dxe_smoke_active();
+#endif
+    if (show_panel) {
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
         printf("\nHV: SAFE RESET on cpu%d: %s\n", smp_id(), why);
@@ -576,13 +583,22 @@ static int hv_join_cpus(void)
         __atomic_store_n(&hv_should_exit[i], true, __ATOMIC_RELEASE);
     spin_unlock(&bhl);
 
+    u64 join_budget_s = 30;
+#ifdef AURA_J715_MU_DXE_SMOKE
+    /* The J715 smoke must report before its 90 s hardware reset. */
+    if (hv_j715_mu_dxe_smoke_active()) {
+        join_budget_s = 8;
+        hv_j715_mu_dxe_smoke_overlay_step("joining: stopping watchdog CPU", -1);
+    }
+#endif
+
     if (hv_wdt_stop()) {
         printf("HV: watchdog CPU did not stop; returning to proxy\n");
         ret = -1;
     }
 
-    /* Single overall 30 s budget across all secondary CPUs (not 30 s * CPUs). */
-    u64 deadline = timeout_calculate(30 * USEC_PER_SEC);
+    /* Single overall budget across all secondary CPUs (not budget * CPUs). */
+    u64 deadline = timeout_calculate(join_budget_s * USEC_PER_SEC);
     u64 freq = mrs(CNTFRQ_EL0);
     for (int i = 0; i < MAX_CPUS; i++) {
         if (i == boot_cpu_idx)
@@ -593,6 +609,9 @@ static int hv_join_cpus(void)
         if (!started)
             continue;
         printf("HV: Waiting for CPU %d to exit\n", i);
+#ifdef AURA_J715_MU_DXE_SMOKE
+        hv_j715_mu_dxe_smoke_overlay_step("joining: waiting for CPU", i);
+#endif
 #ifdef ESP_STAGE2
         hv_fb_logstrip_refresh();
 #endif
@@ -2553,6 +2572,15 @@ static void hv_windows_request_exit(int reason)
     }
 }
 
+#ifdef AURA_J715_MU_DXE_SMOKE
+void hv_j715_stop_after_kernel_fault(void)
+{
+    hv_j715_mu_dxe_smoke_overlay_step("kernel exception captured on CPU", smp_id());
+    hv_windows_request_exit(1);
+    hv_maybe_exit();
+}
+#endif
+
 /* Request first, then let the exception proxy rendezvous/unlock/exit.
  * The boot CPU also observes this flag and performs the normal join path. */
 void hv_windows_abort_guest(void)
@@ -2564,6 +2592,9 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
+#ifdef AURA_J715_MU_DXE_SMOKE
+    hv_j715_mu_dxe_smoke_capture_bugcheck();
+#endif
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2
@@ -3086,6 +3117,23 @@ void hv_tick(struct exc_info *ctx)
     hv_wdt_pet();
 #ifdef AURA_J715_MU_SMOKE
     if (hv_j715_mu_smoke_checkpoint_done()) {
+        hv_windows_request_exit(1);
+        return;
+    }
+#endif
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (ctx)
+        hv_j715_mu_dxe_smoke_sample(ctx->elr, ctx->regs[30]);
+    {
+        u64 cpu_mask = 0;
+        for (int cpu = 0; cpu < MAX_CPUS && cpu < 64; cpu++)
+            if (__atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_RELAXED))
+                cpu_mask |= BIT(cpu);
+        hv_j715_mu_dxe_smoke_overlay(cpu_mask,
+                                     __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_RELAXED));
+    }
+    if (hv_j715_mu_dxe_smoke_should_exit()) {
+        hv_j715_mu_dxe_smoke_overlay_step("exit requested by tick on CPU", smp_id());
         hv_windows_request_exit(1);
         return;
     }

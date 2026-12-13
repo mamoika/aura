@@ -427,6 +427,37 @@ ssize_t fb_console_write(const char *bfr, size_t len)
     return wrote;
 }
 
+/*
+ * Draw one line of text straight into the scanout buffer, `line` text rows above the
+ * bottom edge, whatever the console state is.  It bypasses the shadow buffer on
+ * purpose: a guest owns the panel while this runs, and copying the shadow back would
+ * paint over it.  Only the line itself is overwritten.  Used for live diagnostics
+ * that must stay readable while the guest is still running (or hung).
+ */
+void fb_overlay_text(u32 line, const char *text)
+{
+    if (!console.initialized || !fb.hwptr || !console.font.ptr || !text)
+        return;
+
+    const u32 fw = console.font.width, fh = console.font.height;
+    if (!fw || !fh || (line + 2) * fh > fb.height)
+        return;
+
+    const u32 y0 = fb.height - (line + 2) * fh;
+    const u32 cols = fb.width / fw;
+    for (u32 col = 0; col < cols; col++) {
+        u8 c = *text ? (u8)*text++ : ' ';
+        if (c < 0x20 || c >= 0x7f)
+            c = '?';
+        for (u32 i = 0; i < fh; i++) {
+            u32 *row = fb.hwptr + (size_t)(y0 + i) * fb.stride + col * fw;
+            for (u32 j = 0; j < fw; j++)
+                row[j] = rgb2pixel(font_get_pixel(c, j, i));
+        }
+    }
+    sysop("dsb sy");
+}
+
 static bool fb_console_iodev_can_write(void *opaque)
 {
     UNUSED(opaque);

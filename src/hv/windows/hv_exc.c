@@ -10,6 +10,9 @@
 #include "hv_ave_j804.h"
 #include "hv_isp_j804.h"
 #include "hv_sep_j804.h"
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv_j715_mu_dxe_smoke.h"
+#endif
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
@@ -1031,6 +1034,15 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
         .code = type,
         .info = ctx,
     };
+
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (hv_j715_mu_dxe_smoke_active()) {
+        hv_j715_mu_dxe_smoke_record_proxy_trap(ctx, reason, type);
+        hv_windows_abort_guest();
+        spin_unlock(&bhl);
+        hv_exit_guest(); // does not return
+    }
+#endif
 
     if (hv_standalone_mu_active()) {
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);

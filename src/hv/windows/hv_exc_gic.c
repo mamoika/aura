@@ -133,6 +133,12 @@ struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
 u32 t8152_raise_by_intid[GICV3_CPUIF_NR_INTID];
 u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
 u64 t8152_raise_count[MAX_CPUS];
+#ifdef AURA_J715_MU_DXE_SMOKE
+static u32 j715_ack_p17[MAX_CPUS];
+static u32 j715_ack_p18[MAX_CPUS];
+static u32 j715_ack_sgi[MAX_CPUS];
+static u32 j715_sgi_sent[MAX_CPUS];
+#endif
 
 /* Lowest INTID set in a CPU-interface bitmap, or -1. */
 int hv_t8152_first_set(const u32 *map)
@@ -153,7 +159,7 @@ static bool t8152_mu_icc_logged[MAX_CPUS];
 
 bool hv_t8152_gic(void)
 {
-    return (chip_id == T8152 && hv_soft_gic_cpuif()) ||
+    return ((chip_id == T8152 || chip_id == T8132) && hv_soft_gic_cpuif()) ||
            (hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled());
 }
 
@@ -620,6 +626,10 @@ static void hv_t8152_gic_send_sgi(u64 val)
 {
     u32 intid = gicv3_sgi1r_intid(val);
     int self = smp_id();
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (self >= 0 && self < MAX_CPUS)
+        j715_sgi_sent[self]++;
+#endif
 
     for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
         int cpu = hv_vgic3_cpu_for_frame(frame);
@@ -821,6 +831,14 @@ bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
         gic_cpuif_ack_count[cpu]++;
         if (fx.acknowledged < GICV3_CPUIF_NR_INTID)
             __atomic_fetch_add(&t8152_ack_by_intid[fx.acknowledged], 1, __ATOMIC_RELAXED);
+#ifdef AURA_J715_MU_DXE_SMOKE
+        if (fx.acknowledged == (s32)HV_VGIC_TIMER_P_INTID)
+            j715_ack_p17[cpu]++;
+        else if (fx.acknowledged == (s32)HV_VGIC_TIMER_V_INTID)
+            j715_ack_p18[cpu]++;
+        else if (fx.acknowledged < 16)
+            j715_ack_sgi[cpu]++;
+#endif
         if (!gic_cpuif_acked[cpu]) {
             gic_cpuif_acked[cpu] = true;
             printf("HV: T8152: guest acknowledged emulated INTID %d on CPU %d from pc 0x%lx\n",
@@ -1647,3 +1665,23 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
 
     return true;
 }
+
+#ifdef AURA_J715_MU_DXE_SMOKE
+void hv_j715_print_percpu_telemetry(void)
+{
+    u16 nframes = hv_vgic3_num_cpus();
+    if (!nframes)
+        nframes = 10;
+    printf("J715 Per-CPU GIC/Timer/WFI (boot=CPU %d):\n", boot_cpu_idx);
+    for (u16 f = 0; f < nframes; f++) {
+        int c = hv_vgic3_cpu_for_frame(f);
+        if (c < 0 || c >= MAX_CPUS)
+            c = f;
+        u32 en0 = hv_vgic3_redist_enabled0(c);
+        printf("  cpu%d: ack=%u eoi=%u p17=%u p18=%u sgi=%u tx=%u wfi=%lu grp1=%u pmr=0x%02x en0=0x%x\n",
+               c, gic_cpuif_ack_count[c], gic_cpuif_eoi_count[c], j715_ack_p17[c], j715_ack_p18[c],
+               j715_ack_sgi[c], j715_sgi_sent[c], wfi_trap_count[c], t8152_cpuif[c].igrpen1,
+               t8152_cpuif[c].pmr, en0);
+    }
+}
+#endif

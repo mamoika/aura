@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv_j715_mu_dxe_smoke.h"
+#endif
 
 /*
  * Chip tag for the absent-PMUv3 recovery's console lines.  The recovery started on T8142
@@ -67,7 +70,8 @@ static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)
  * the read case: it answers the same membership question because that is
  * decided by the register, not the direction.
  */
-static bool hv_t8142_sysreg_assist_impl(u32 instruction, u64 input, u64 *output, bool probe)
+static bool hv_t8142_sysreg_assist_impl(u32 instruction, u64 input, u64 *output, bool probe,
+                                       bool pmu_only)
 {
     bool is_read;
 
@@ -100,7 +104,7 @@ static bool hv_t8142_sysreg_assist_impl(u32 instruction, u64 input, u64 *output,
      * that later services it are the same decision by construction.
      */
     if (!hv_handle_software_pmu(reg, is_read, rt, regs) &&
-        !hv_handle_t8142_gic_cpuif(reg, is_read, rt, regs, probe))
+        (pmu_only || !hv_handle_t8142_gic_cpuif(reg, is_read, rt, regs, probe)))
         return false;
 
     if (output)
@@ -120,13 +124,13 @@ bool hv_handle_t8142_sysreg_assist(u32 instruction, u64 input, u64 *output)
             *output = value;
         return true;
     }
-    return hv_t8142_sysreg_assist_impl(instruction, input, output, false);
+    return hv_t8142_sysreg_assist_impl(instruction, input, output, false, false);
 }
 
 /* Same decoder, asked without consequences -- see hv_t8142_sysreg_assist_impl. */
 static bool hv_t8142_insn_is_absent_reg(u32 instruction)
 {
-    return hv_t8142_sysreg_assist_impl(instruction, 0, NULL, true);
+    return hv_t8142_sysreg_assist_impl(instruction, 0, NULL, true, false);
 }
 
 /*
@@ -485,12 +489,8 @@ static bool hv_can_displace_vector_insn(u32 insn)
  * invalidate is equally required: without it the ISB may retire before the
  * invalidate has been observed.
  */
-/* Automatic guest mutation requires the explicit experimental boot profile. */
-static void hv_write_guest_insn(u64 pa, u32 insn)
+static void hv_publish_guest_insn(u64 pa, u32 insn)
 {
-    if (!hv_windows_guest_compat_enabled())
-        return;
-
     write32(pa, insn);
     sysop("dsb ish");
     dc_civac(pa);
@@ -499,6 +499,421 @@ static void hv_write_guest_insn(u64 pa, u32 insn)
     sysop("dsb ish");
     sysop("isb");
 }
+
+/* Automatic guest mutation requires the explicit experimental boot profile. */
+static void hv_write_guest_insn(u64 pa, u32 insn)
+{
+    if (hv_windows_guest_compat_enabled())
+        hv_publish_guest_insn(pa, insn);
+}
+
+#ifdef AURA_J715_MU_DXE_SMOKE
+#define J715_WBM_PMU_HVC     0x4d32
+#define J715_WBM_PMU_TRAP    (0xd4000002U | (J715_WBM_PMU_HVC << 5))
+#define J715_WBM_IMAGE_SIZE  0x341000
+#define J715_WBM_PE_STAMP    0x7786e42f
+#define J715_WBM_SYNC_RVA    0x3da00
+#define J715_WBM_SYNC_FIRST  0xd5384021U /* MRS X1, ELR_EL1 */
+#define J715_WINLOAD_SIZE    0x34d000
+#define J715_WINLOAD_STAMP   0x6bf1fa02
+#define J715_WINLOAD_SYNC    0x1a00
+#define J715_FGT_VBAR_EL1    BIT(38)
+#define J715_KERNEL_SIZE    0x124a000ULL
+#define J715_KERNEL_STAMP   0x409ce488U
+#define J715_KERNEL_VBAR    0x636800ULL
+#define J715_KERNEL_PMCCNTR 0x500afcULL
+
+struct j715_pmu_image {
+    u64 size;
+    u32 stamp, sync_rva;
+    u64 base, emulated, first_pc;
+    u32 first_insn;
+};
+
+static struct j715_pmu_image j715_wbm = {
+    .size = J715_WBM_IMAGE_SIZE, .stamp = J715_WBM_PE_STAMP, .sync_rva = J715_WBM_SYNC_RVA,
+};
+static struct j715_pmu_image j715_winload = {
+    .size = J715_WINLOAD_SIZE, .stamp = J715_WINLOAD_STAMP, .sync_rva = J715_WINLOAD_SYNC,
+};
+static bool j715_vbar_trap;
+static u64 j715_saved_hfgwtr;
+static u64 j715_vbar_writes;
+static u64 j715_kernel_base, j715_kernel_vbar, j715_kernel_emulated, j715_kernel_el0_emulated,
+    j715_kernel_el0_unhandled, j715_kernel_el0_unhandled_pc, j715_kernel_replayed;
+static u32 j715_kernel_el0_unhandled_insn;
+static bool j715_kernel_el0_unhandled_valid;
+static u64 j715_kernel_elr, j715_kernel_esr, j715_kernel_far, j715_kernel_spsr;
+static u64 j715_kernel_sctlr, j715_kernel_tcr, j715_kernel_ttbr1, j715_kernel_mair;
+static u64 j715_kernel_pte[4];
+static u32 j715_kernel_pte_levels;
+static u32 j715_kernel_fault_opcode;
+static bool j715_kernel_fault_opcode_valid;
+static bool j715_kernel_fault_ready;
+#define J715_KERNEL_HIST_MAX 16
+static struct {
+    u64 esr;
+    u64 pc;
+    u64 last_far;
+    u32 opcode;
+    u32 count;
+} j715_kernel_hist[J715_KERNEL_HIST_MAX];
+static u32 j715_kernel_hist_used;
+static u32 j715_kernel_hist_overflow;
+static spinlock_t j715_kernel_hist_lock = SPINLOCK_INIT;
+static const u32 j715_kernel_vector_first[] = {0xd5384112U, 0x1400049fU, 0xd10dc3ffU};
+
+static void j715_walk_el1_pt(u64 ttbr1, u64 va, u64 out[4], u32 *levels)
+{
+    *levels = 0;
+    for (int i = 0; i < 4; i++)
+        out[i] = 0;
+    if ((va >> 48) != 0xffff)
+        return;
+    u64 table = ttbr1 & 0x0000fffffffff000ULL;
+    for (u32 lvl = 0; lvl < 4; lvl++) {
+        u64 idx = (va >> (39 - lvl * 9)) & 0x1ff;
+        u64 pte_pa = table + idx * 8;
+        if (!hv_j715_mu_dxe_smoke_in_ram(pte_pa, 8))
+            break;
+        u64 desc = read64(pte_pa);
+        out[lvl] = desc;
+        *levels = lvl + 1;
+        if ((desc & 3) != 3)
+            break;
+        table = desc & 0x0000fffffffff000ULL;
+    }
+}
+
+static void j715_record_kernel_hist(u64 esr, u64 pc, u64 far, u32 insn)
+{
+    spin_lock(&j715_kernel_hist_lock);
+    for (u32 i = 0; i < j715_kernel_hist_used; i++) {
+        if (j715_kernel_hist[i].esr == esr && j715_kernel_hist[i].pc == pc &&
+            j715_kernel_hist[i].opcode == insn) {
+            j715_kernel_hist[i].count++;
+            j715_kernel_hist[i].last_far = far;
+            spin_unlock(&j715_kernel_hist_lock);
+            return;
+        }
+    }
+    if (j715_kernel_hist_used < J715_KERNEL_HIST_MAX) {
+        u32 idx = j715_kernel_hist_used++;
+        j715_kernel_hist[idx].esr = esr;
+        j715_kernel_hist[idx].pc = pc;
+        j715_kernel_hist[idx].last_far = far;
+        j715_kernel_hist[idx].opcode = insn;
+        j715_kernel_hist[idx].count = 1;
+    } else {
+        j715_kernel_hist_overflow++;
+    }
+    spin_unlock(&j715_kernel_hist_lock);
+}
+
+static bool j715_install_pmu_vector(struct j715_pmu_image *image, u64 base)
+{
+    if ((base & 0xfff) || !hv_j715_mu_dxe_smoke_in_ram(base, image->size))
+        return false;
+    u64 vector = base + image->sync_rva;
+    if (hv_absent_pmu_translate(base, false, 4) != base ||
+        hv_absent_pmu_translate(vector, false, 4) != vector || read16(base) != 0x5a4d)
+        return false;
+    if (image->base == base && read32(vector) == J715_WBM_PMU_TRAP)
+        return true;
+    u32 pe_offset = read32(base + 0x3c);
+    if (pe_offset < 0x40 || pe_offset > 0xf00 || (pe_offset & 3))
+        return false;
+    u64 pe = base + pe_offset;
+    if (read32(pe) != 0x4550 || read16(pe + 4) != 0xaa64 ||
+        read32(pe + 8) != image->stamp || read32(pe + 0x50) != image->size ||
+        read32(vector) != J715_WBM_SYNC_FIRST || read32(vector + 4) != 0xd5384002U ||
+        read32(vector + 8) != 0xd5385203U || read32(vector + 12) != 0x14000000)
+        return false;
+
+    /* Intercept before the Windows prologue overwrites X1-X3. */
+    hv_publish_guest_insn(vector, J715_WBM_PMU_TRAP);
+    if (read32(vector) != J715_WBM_PMU_TRAP)
+        return false;
+    image->base = base;
+    return true;
+}
+
+bool hv_j715_wbm_install_pmu_vector(u64 base, u64 size)
+{
+    if (!hv_j715_mu_dxe_smoke_active() || cpu_features->apple_sysregs_unlocked ||
+        size != j715_wbm.size || (j715_wbm.base && j715_wbm.base != base) ||
+        !j715_install_pmu_vector(&j715_wbm, base))
+        return false;
+    if (!j715_vbar_trap && !j715_winload.base && hv_j715_mu_dxe_smoke_winpe_active() &&
+        smp_id() == boot_cpu_idx &&
+        FIELD_GET(ID_AA64MMFR0_FGT, mrs(SYS_ID_AA64MMFR0_EL1))) {
+        /* Boot Manager loads winload itself. Trap its vector write before its first UNDEF. */
+        j715_saved_hfgwtr = mrs(SYS_HFGWTR_EL2);
+        msr(SYS_HFGWTR_EL2, j715_saved_hfgwtr | J715_FGT_VBAR_EL1);
+        sysop("isb");
+        j715_vbar_trap = true;
+    }
+    return true;
+}
+
+static u64 j715_kernel_pa(u64 va, size_t size)
+{
+    if (size > 0x1000 - (va & 0xfff))
+        return 0;
+    u64 pa = hv_translate_el(va, false, false, 1, NULL);
+    return hv_j715_mu_dxe_smoke_in_ram(pa, size) ? pa : 0;
+}
+
+static void j715_try_kernel_vectors(u64 vbar)
+{
+    if ((vbar >> 48) != 0xffff || j715_kernel_vbar || !j715_winload.base)
+        return;
+    u64 base = vbar - J715_KERNEL_VBAR;
+    if ((base & 0x1fffff) || base > UINT64_MAX - J715_KERNEL_SIZE)
+        return;
+    u64 dos = j715_kernel_pa(base, 0x1000);
+    if (!dos || read16(dos) != 0x5a4d)
+        return;
+    u32 pe_offset = read32(dos + 0x3c);
+    if (pe_offset < 0x40 || pe_offset > 0xf00 || (pe_offset & 3))
+        return;
+    u64 pe = dos + pe_offset;
+    if (read32(pe) != 0x4550 || read16(pe + 4) != 0xaa64 ||
+        read32(pe + 8) != J715_KERNEL_STAMP || read32(pe + 0x50) != J715_KERNEL_SIZE)
+        return;
+
+    u64 site = j715_kernel_pa(base + J715_KERNEL_PMCCNTR, 4);
+    u64 sp0 = j715_kernel_pa(vbar, 8);
+    u64 spx = j715_kernel_pa(vbar + HV_VECTOR_SYNC_CURRENT_SPX, 4);
+    u64 el0 = j715_kernel_pa(vbar + HV_VECTOR_SYNC_LOWER_A64, 4);
+    if (!site || !sp0 || !spx || read32(site) != 0xd53b9d08U ||
+        read32(sp0) != j715_kernel_vector_first[0] || read32(sp0 + 4) != 0x927cee5fU ||
+        read32(spx) != j715_kernel_vector_first[1])
+        return;
+    j715_kernel_base = base;
+    __atomic_store_n(&j715_kernel_vbar, vbar, __ATOMIC_RELEASE);
+    hv_publish_guest_insn(sp0, J715_WBM_PMU_TRAP);
+    hv_publish_guest_insn(spx, J715_WBM_PMU_TRAP);
+    if (el0 && read32(el0) == j715_kernel_vector_first[2])
+        hv_publish_guest_insn(el0, J715_WBM_PMU_TRAP);
+}
+
+bool hv_j715_winload_vbar_write(u64 value)
+{
+    if (!j715_vbar_trap || !hv_j715_mu_dxe_smoke_winpe_active() || smp_id() != boot_cpu_idx)
+        return false;
+    j715_vbar_writes++;
+    const u64 vector_base_rva = J715_WINLOAD_SYNC - HV_VECTOR_SYNC_CURRENT_SPX;
+    if ((value >> 48) == 0xffff)
+        j715_try_kernel_vectors(value);
+    else if (value >= vector_base_rva && !j715_winload.base)
+        j715_install_pmu_vector(&j715_winload, value - vector_base_rva);
+    msr(VBAR_EL12, value);
+    sysop("isb");
+    return true;
+}
+
+void hv_j715_winload_restore_vbar_trap(void)
+{
+    if (!j715_vbar_trap)
+        return;
+    msr(SYS_HFGWTR_EL2, j715_saved_hfgwtr);
+    sysop("isb");
+    j715_vbar_trap = false;
+}
+
+static bool hv_j715_handle_kernel_pmu(struct exc_info *ctx)
+{
+    const u64 vbar = __atomic_load_n(&j715_kernel_vbar, __ATOMIC_ACQUIRE);
+    if (!vbar)
+        return false;
+    /*
+     * Windows switches VBAR_EL1 to frontend mitigation tables such as
+     * KiArm64ExceptionBhbSbVectors (nt+0x630800), whose entries branch directly
+     * into KiArm64ExceptionVectors (j715_kernel_vbar = nt+0x636800) where our
+     * HVC #J715_WBM_PMU_HVC sits.  Match ctx->elr directly against
+     * j715_kernel_vbar (NOT mrs(VBAR_EL12)) so every frontend vector table
+     * works identically.
+     */
+    const u64 slot = ctx->elr - vbar - sizeof(u32);
+    if (slot != HV_VECTOR_SYNC_CURRENT_SP0 && slot != HV_VECTOR_SYNC_CURRENT_SPX &&
+        slot != HV_VECTOR_SYNC_LOWER_A64)
+        return false;
+    const u64 esr = mrs(ESR_EL12);
+    if (slot == HV_VECTOR_SYNC_LOWER_A64) {
+        if (esr == 0x02000000) {
+            const u64 pc = mrs(ELR_EL12);
+            const u64 pstate = mrs(SPSR_EL12);
+            u64 pa = (!(pc & 3) && (pc >> 48) == 0) ? hv_translate_el(pc, false, false, 0, NULL) : 0;
+            if (pa && hv_j715_mu_dxe_smoke_in_ram(pa, 4) && (pstate & SPSR_M) == SPSR_M_EL0) {
+                u32 insn = read32(pa);
+                u32 rt = insn & 31;
+                u64 output = 0;
+                if ((insn & 0xffe00000U) == 0xd5200000U &&
+                    hv_t8142_sysreg_assist_impl(insn, rt < 31 ? ctx->regs[rt] : 0, &output, false,
+                                                true)) {
+                    if (rt < 31)
+                        ctx->regs[rt] = output;
+                    ctx->elr = pc + sizeof(u32);
+                    ctx->spsr = pstate;
+                    __atomic_fetch_add(&j715_kernel_el0_emulated, 1, __ATOMIC_RELAXED);
+                    return true;
+                }
+                if (__atomic_fetch_add(&j715_kernel_el0_unhandled, 1, __ATOMIC_RELAXED) == 0) {
+                    j715_kernel_el0_unhandled_pc = pc;
+                    j715_kernel_el0_unhandled_insn = insn;
+                    j715_kernel_el0_unhandled_valid = true;
+                }
+            } else if (__atomic_fetch_add(&j715_kernel_el0_unhandled, 1, __ATOMIC_RELAXED) == 0) {
+                j715_kernel_el0_unhandled_pc = pc;
+                j715_kernel_el0_unhandled_insn = 0;
+                j715_kernel_el0_unhandled_valid = false;
+            }
+        }
+        /* Fast pass-through for EL0 syscalls (SVC) and user page faults: replay sub sp, sp, #0x370. */
+        ctx->sp[1] -= 0x370;
+        return true;
+    }
+    const u64 pc = mrs(ELR_EL12);
+    const u64 pstate = mrs(SPSR_EL12);
+    u64 pa = (pc & 3) ? 0 : j715_kernel_pa(pc, 4);
+    u32 insn = pa ? read32(pa) : 0;
+    if (esr == 0x02000000 && pa && (pc >> 48) == 0xffff &&
+        ((pstate & SPSR_M) == SPSR_M_EL1H || (pstate & SPSR_M) == SPSR_M_EL1T)) {
+        u32 rt = insn & 31;
+        u64 output = 0;
+        if (hv_t8142_sysreg_assist_impl(insn, rt < 31 ? ctx->regs[rt] : 0, &output, false, true)) {
+            if ((insn & 0xffe00000U) == 0xd5200000U && rt < 31)
+                ctx->regs[rt] = output;
+            ctx->elr = pc + sizeof(u32);
+            ctx->spsr = pstate;
+            __atomic_fetch_add(&j715_kernel_emulated, 1, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+
+    const u64 far = mrs(FAR_EL12);
+    j715_record_kernel_hist(esr, pc, far, insn);
+    if (__atomic_fetch_add(&j715_kernel_replayed, 1, __ATOMIC_RELAXED) == 0) {
+        j715_kernel_elr = pc;
+        j715_kernel_esr = esr;
+        j715_kernel_far = far;
+        j715_kernel_spsr = pstate;
+        j715_kernel_fault_opcode = insn;
+        j715_kernel_fault_opcode_valid = pa != 0;
+        j715_kernel_sctlr = mrs(SCTLR_EL12);
+        j715_kernel_tcr = mrs(TCR_EL12);
+        j715_kernel_ttbr1 = mrs(TTBR1_EL12);
+        j715_kernel_mair = mrs(MAIR_EL12);
+        j715_walk_el1_pt(j715_kernel_ttbr1, far, j715_kernel_pte, &j715_kernel_pte_levels);
+        __atomic_store_n(&j715_kernel_fault_ready, true, __ATOMIC_RELEASE);
+    }
+    return hv_replay_vector_insn(ctx, vbar + slot, j715_kernel_vector_first[slot != 0], true);
+}
+
+bool hv_j715_kernel_fault_captured(void)
+{
+    return __atomic_load_n(&j715_kernel_fault_ready, __ATOMIC_ACQUIRE);
+}
+
+void hv_j715_kernel_pmu_counts(u64 *emulated, u64 *forwarded)
+{
+    *emulated = __atomic_load_n(&j715_kernel_emulated, __ATOMIC_RELAXED);
+    *forwarded = __atomic_load_n(&j715_kernel_replayed, __ATOMIC_RELAXED);
+}
+
+static bool hv_j715_handle_wbm_pmu(struct exc_info *ctx)
+{
+    if (!hv_j715_mu_dxe_smoke_active() || (ctx->esr & 0xffff) != J715_WBM_PMU_HVC)
+        return false;
+    if (hv_j715_handle_kernel_pmu(ctx))
+        return true;
+    struct j715_pmu_image *image = &j715_wbm;
+    if (j715_winload.base && ctx->elr == j715_winload.base + j715_winload.sync_rva + sizeof(u32))
+        image = &j715_winload;
+    u64 vector = image->base + image->sync_rva;
+    if (!image->base || ctx->elr != vector + sizeof(u32) ||
+        mrs(VBAR_EL12) != vector - HV_VECTOR_SYNC_CURRENT_SPX)
+        return false;
+
+    u64 pc = mrs(ELR_EL12);
+    u64 pstate = mrs(SPSR_EL12);
+    if ((pstate & SPSR_M) == SPSR_M_EL1H)
+        hv_j715_mu_dxe_smoke_sample(pc, ctx->regs[30]);
+    if (mrs(ESR_EL12) == 0x02000000 && (pstate & SPSR_M) == SPSR_M_EL1H &&
+        !(pc & 3) && pc >= image->base && pc - image->base < image->size) {
+        u64 pa = hv_absent_pmu_translate(pc, false, sizeof(u32));
+        if (pa >= image->base && pa - image->base < image->size) {
+            u32 insn = read32(pa);
+            u32 rt = insn & 31;
+            u64 output = 0;
+            if (hv_t8142_sysreg_assist_impl(insn, rt < 31 ? ctx->regs[rt] : 0, &output, false,
+                                           true)) {
+                if ((insn & 0xffe00000U) == 0xd5200000U && rt < 31)
+                    ctx->regs[rt] = output;
+                ctx->elr = pc + sizeof(u32);
+                ctx->spsr = pstate;
+                if (image->emulated++ == 0) {
+                    image->first_pc = pc;
+                    image->first_insn = insn;
+                }
+                return true;
+            }
+        }
+    }
+
+    return hv_replay_vector_insn(ctx, vector, J715_WBM_SYNC_FIRST, true);
+}
+
+void hv_j715_wbm_print_pmu(void)
+{
+    printf("\nJ715 WBM PMU: armed=%d emulated=%lu first-pc=0x%lx opcode=0x%08x\n",
+           j715_wbm.base != 0, j715_wbm.emulated, j715_wbm.first_pc, j715_wbm.first_insn);
+    printf("J715 Winload PMU: vbar-writes=%lu armed=%d emulated=%lu first-pc=0x%lx opcode=0x%08x\n",
+           j715_vbar_writes, j715_winload.base != 0, j715_winload.emulated, j715_winload.first_pc,
+           j715_winload.first_insn);
+    printf("J715 Kernel PMU: armed=%d emulated=%lu el0=%lu el0-unhandled=%lu forwarded=%lu\n",
+           j715_kernel_vbar != 0, j715_kernel_emulated, j715_kernel_el0_emulated,
+           j715_kernel_el0_unhandled, j715_kernel_replayed);
+    if (j715_kernel_el0_unhandled)
+        printf("J715 EL0 first unhandled UNDEF: PC=0x%lx op=0x%08x valid=%d\n",
+               j715_kernel_el0_unhandled_pc, j715_kernel_el0_unhandled_insn,
+               j715_kernel_el0_unhandled_valid);
+    if (j715_kernel_replayed) {
+        printf("J715 Kernel first exception: ELR=0x%lx ESR=0x%lx FAR=0x%lx\n",
+               j715_kernel_elr, j715_kernel_esr, j715_kernel_far);
+        printf("J715 Kernel first exception: SPSR=0x%lx opcode=0x%08x valid=%d\n",
+               j715_kernel_spsr, j715_kernel_fault_opcode, j715_kernel_fault_opcode_valid);
+        printf("J715 Kernel MMU: SCTLR=0x%lx TCR=0x%lx TTBR1=0x%lx MAIR=0x%lx\n",
+               j715_kernel_sctlr, j715_kernel_tcr, j715_kernel_ttbr1, j715_kernel_mair);
+        printf("J715 Kernel PTE (%u): L0=0x%lx L1=0x%lx L2=0x%lx L3=0x%lx\n",
+               j715_kernel_pte_levels, j715_kernel_pte[0], j715_kernel_pte[1], j715_kernel_pte[2],
+               j715_kernel_pte[3]);
+        u32 used = j715_kernel_hist_used;
+        printf("J715 Kernel exc hist (%u distinct, %u overflow):\n", used,
+               j715_kernel_hist_overflow);
+        u32 order[J715_KERNEL_HIST_MAX];
+        for (u32 i = 0; i < used; i++)
+            order[i] = i;
+        for (u32 i = 0; i < used; i++) {
+            for (u32 j = i + 1; j < used; j++) {
+                if (j715_kernel_hist[order[j]].count > j715_kernel_hist[order[i]].count) {
+                    u32 tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+        u32 show = used < 8 ? used : 8;
+        for (u32 i = 0; i < show; i++) {
+            u32 k = order[i];
+            printf("  n=%u ESR=0x%lx PC=0x%lx op=0x%08x far=0x%lx\n", j715_kernel_hist[k].count,
+                   j715_kernel_hist[k].esr, j715_kernel_hist[k].pc, j715_kernel_hist[k].opcode,
+                   j715_kernel_hist[k].last_far);
+        }
+    }
+}
+#endif
 
 static bool hv_patch_t8142_undef_vector(u64 slot)
 {
@@ -1353,6 +1768,10 @@ static u64 el1_sync_emul;
  */
 bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
 {
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (hv_j715_handle_wbm_pmu(ctx))
+        return true;
+#endif
     if (!hv_windows_guest_compat_enabled())
         return false;
 

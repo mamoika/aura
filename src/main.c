@@ -24,6 +24,9 @@
 #ifdef AURA_J715_MU_SMOKE
 #include "hv/windows/hv_j715_mu_smoke.h"
 #endif
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv/windows/hv_j715_mu_dxe_smoke.h"
+#endif
 #include "t8152_board.h"
 #include "kboot.h"
 #include "malloc.h"
@@ -597,6 +600,9 @@ void aura_main(void)
 #endif
 #ifdef AURA_J715_MU_SMOKE
     hv_j715_mu_smoke_run();
+#endif
+#ifdef AURA_J715_MU_DXE_SMOKE
+    hv_j715_mu_dxe_smoke_run();
 #endif
     cpufreq_fixup();
 #endif

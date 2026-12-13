@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv_j715_mu_dxe_smoke.h"
+#endif
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
@@ -218,6 +221,12 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     u64 *regs = ctx->regs;
 
     regs[31] = 0;
+
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 12, 0, 0)) &&
+        hv_j715_winload_vbar_write(regs[rt]))
+        return true;
+#endif
 
     hv_count_tlbi_trap(reg);
 
@@ -1470,6 +1479,27 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             return true;
         }
     }
+#ifdef AURA_J715_MU_DXE_SMOKE
+    if (ctx->regs[0] == 0x4a373135504d55ULL && FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_HVC) {
+        ctx->regs[0] = hv_j715_wbm_install_pmu_vector(ctx->regs[1], ctx->regs[2]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_j715_mu_dxe_smoke_active()) {
+        u32 instruction = ctx->regs[1];
+        u64 output = 0;
+        /* J715 WBM reads the cycle counter while Mu still owns the EL1 vectors. */
+        bool handled = (instruction & 0xffffffe0U) == 0xd53b9d00U &&
+                       hv_handle_t8142_sysreg_assist(instruction, 0, &output);
+        if (handled && !t8142_sysreg_assist_logged) {
+            printf("HV: J715: forwarded PMCCNTR_EL0 read at ELR_EL1=0x%lx ESR_EL1=0x%lx\n",
+                   ctx->regs[3], ctx->regs[4]);
+            t8142_sysreg_assist_logged = true;
+        }
+        ctx->regs[0] = handled;
+        ctx->regs[1] = output;
+        return true;
+    }
+#endif
     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()) {
         u64 output = 0;
         bool handled = hv_handle_t8142_sysreg_assist((u32)ctx->regs[1], ctx->regs[2],
@@ -1555,7 +1585,14 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
 bool hv_handle_smc(struct exc_info *ctx) {
     if (hv_handle_aura_call(ctx))
         return true;
-    printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
+    u64 fn = ctx->regs[0];
+    static u32 unknown_smc_logs;
+    if ((fn & ~0x1fULL) == 0x84000000ULL || (fn & ~0x1fULL) == 0xc4000000ULL) {
+        printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", fn);
+    } else if (__atomic_fetch_add(&unknown_smc_logs, 1, __ATOMIC_RELAXED) < 8) {
+        printf("PSCI SMC DEBUG: unknown SMC/HVC 0x%lx at ELR=0x%lx EC=0x%lx\n", fn, ctx->elr,
+               (ctx->esr >> 26) & 0x3f);
+    }
     bool handled_smc = hv_handle_psci_smc(ctx);
     return handled_smc;
 }

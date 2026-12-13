@@ -30,6 +30,9 @@
 #include "guest_diag.h"
 #include "hv_platform.h"
 #include "hv_psci.h"
+#ifdef AURA_J715_MU_DXE_SMOKE
+#include "hv_j715_mu_dxe_smoke.h"
+#endif
 #include "malloc.h"
 #include "memory.h"
 #include "pcie.h"
@@ -1114,6 +1117,8 @@ int hv_psci_turn_on_cpu(uint64_t target_cpu, uint64_t entry_point, uint64_t cont
         return PSCI_STATUS_INVALID_PARAMETERS;
     if (!entry_point || (entry_point & 3) || !hv_pt_is_ram(entry_point))
         return PSCI_STATUS_INVALID_ADDRESS;
+    if (cpu == (unsigned int)boot_cpu_idx)
+        return PSCI_STATUS_ALREADY_ON;
     if (!smp_is_alive(cpu))
         return PSCI_STATUS_INTERNAL_FAILURE;
 
@@ -1460,6 +1465,9 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
             break;
         case PSCI_SYSTEM_POWEROFF_FUNCTION_ID:
         case PSCI_SYSTEM_RESET_FUNCTION_ID:
+#ifdef AURA_J715_MU_DXE_SMOKE
+            hv_j715_mu_dxe_smoke_capture_reset_stack(ctx->regs[29], ctx->regs[30]);
+#endif
             hv_windows_system_exit(function_id == PSCI_SYSTEM_RESET_FUNCTION_ID);
         default:
             break;

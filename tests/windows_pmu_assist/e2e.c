@@ -10,7 +10,7 @@ static void trace(const char *name,u64 value,const struct exc_info *c){printf("T
 static void dispatch_equal(u32 insn,u64 input){
  reset_effects();u64 actual=0xdeadbeefcafef00dULL;bool got=hv_handle_t8142_sysreg_assist(insn,input,&actual);u64 reads=clock_reads,gics=gic_calls,gen=generic_entries,carrier=carrier_x18;u32 p=pending,a=active,ack=ack_count,eoi=eoi_count;
  need(gen==((EXPECT_FAST&&eligible(insn))?0:1),"exact fast-branch admission");
- reset_effects();u64 expected=0xdeadbeefcafef00dULL;bool want=hv_t8142_sysreg_assist_impl(insn,input,&expected,false);
+ reset_effects();u64 expected=0xdeadbeefcafef00dULL;bool want=hv_t8142_sysreg_assist_impl(insn,input,&expected,false,false);
  need(got==want&&actual==expected,"generic result/output equivalence");need(reads==clock_reads&&gics==gic_calls&&p==pending&&a==active&&ack==ack_count&&eoi==eoi_count&&carrier==carrier_x18,"generic side-effect equivalence");
 }
 int main(void){
