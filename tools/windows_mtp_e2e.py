@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = """disabled success chip board model sid mapper compatible data-reg
+CASES = """disabled success j715-success j715-wrong-board chip board model sid mapper compatible data-reg
 segment-size segment-overflow segment-alias gates-size ram-outside heap-overlap
 adt-overlap firmware-overlap power-fail power-inactive asc-allocation running locked
 active-root active-stream bypass tlbi-busy mmio-fault dapf dart-allocation
@@ -55,7 +55,7 @@ def main():
             if expected:
                 assert expected in result.stdout, (case, result.stdout)
                 assert "failed; allocations retained" in result.stdout
-            if case in {"success", "runtime-fail", "stop-fail", "final-map"}:
+            if case in {"success", "j715-success", "runtime-fail", "stop-fail", "final-map"}:
                 assert "phase7 notifications app=2 debug=1 oslog=3" in result.stdout
             report["cases"].append(case)
         report["result"] = "passed"

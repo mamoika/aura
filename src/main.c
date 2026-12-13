@@ -602,6 +602,8 @@ void aura_main(void)
     hv_j715_mu_smoke_run();
 #endif
 #ifdef AURA_J715_MU_DXE_SMOKE
+    if (hv_j715_try_chainload_stage2())
+        goto next_stage;
     hv_j715_mu_dxe_smoke_run();
 #endif
     cpufreq_fixup();

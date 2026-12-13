@@ -25,19 +25,26 @@
 #ifndef J715_MU_DXE_SMOKE_HOST_TEST
 #include "hv_j715_mu_dxe_smoke.h"
 #include "adt.h"
+#include "chainload.h"
 #include "fb.h"
 #include "heapblock.h"
 #include "hv.h"
+#include "hv_ahci.h"
 #include "iodev.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
+#include "mtp_handoff.h"
 #include "nvme.h"
+#include "pmgr.h"
 #include "smp.h"
 #include "soc.h"
+#include "spmi.h"
 #include "string.h"
+#include "tps6598x.h"
 #include "utils.h"
 #include "wdt.h"
+#include "windows_gpu_fw.h"
 #include "xnuboot.h"
 
 #include "tinf/tinf.h"
@@ -294,6 +301,170 @@ static bool gpt_name_is_j715winpe(const u8 *utf16)
             return false;
     }
     return utf16[(sizeof(want) - 1) * 2] == 0 && utf16[(sizeof(want) - 1) * 2 + 1] == 0;
+}
+
+/* Parse any nvme.sart= variable appended by Stage-1 chainload_image(). */
+static void j715_adopt_chained_sart(const u8 *start, const u8 *end)
+{
+    static const char prefix[] = "nvme.sart=";
+    const size_t plen = sizeof(prefix) - 1;
+    if (!start || end <= start || (size_t)(end - start) < plen + 2)
+        return;
+    for (const u8 *p = start; p + plen < end; p++) {
+        if (memcmp(p, prefix, plen) == 0) {
+            const u8 *q = p + plen;
+            while (q < end && *q && *q != '\n' && *q != '\r')
+                q++;
+            size_t vlen = (size_t)(q - (p + plen));
+            if (vlen > 0 && vlen < 512) {
+                char buf[512];
+                memcpy(buf, p + plen, vlen);
+                buf[vlen] = 0;
+                if (nvme_set_sart_var(buf))
+                    printf("J715 NVMe: adopted Stage-1 nvme.sart handoff\n");
+                return;
+            }
+        }
+    }
+}
+
+#define J715_STG2_OFFSET_BLKS 524288ULL /* +2.0 GiB inside the 2.38 GiB J715WINPE partition */
+#define J715_STG2_MAX_BYTES   (32ULL << 20)
+
+static void dxe_finish(const char *result, bool show_log) __attribute__((noreturn));
+
+bool hv_j715_try_chainload_stage2(void)
+{
+    u64 payload_pa = DXE_PAYLOAD_PA();
+    u64 kdata_top = cur_boot_args.top_of_kernel_data;
+    if (kdata_top >= payload_pa + sizeof(struct j715_dxe_payload_hdr)) {
+        struct j715_dxe_payload_hdr hdr;
+        memcpy(&hdr, DXE_PHYS_PTR(payload_pa), sizeof(hdr));
+        if (hdr.magic == DXE_PAYLOAD_MAGIC || hdr.magic == DXE_WINPE_MAGIC)
+            return false; /* Already Stage-2 or embedded image. */
+    }
+
+    fb_set_active(true);
+    printf("\nJ715 STAGE-1 CHAINLOADER: loading Stage-2 from NVMe...\n");
+    wdt_arm_seconds(45);
+
+    const u32 nsid = 1;
+    const u32 blk = 4096;
+    u8 *sec = memalign(blk, blk);
+    u8 *hdr = memalign(blk, blk);
+    u8 *bounce = memalign(blk, (size_t)NVME_MAX_READ_BLOCKS * blk);
+    if (!sec || !hdr || !bounce) {
+        free(sec);
+        free(hdr);
+        free(bounce);
+        dxe_finish("FAIL (Stage-1 DMA alloc)", false);
+    }
+
+    if (!nvme_init()) {
+        free(sec);
+        free(hdr);
+        free(bounce);
+        dxe_finish("FAIL (Stage-1 nvme_init)", false);
+    }
+    char *sart_var = nvme_sart_var();
+
+    u64 found_first = 0, found_last = 0;
+    if (nvme_read(nsid, 1, sec) && memcmp(sec, "EFI PART", 8) == 0) {
+        u64 part_lba = 0;
+        u32 num_parts = 0, ent_size = 0;
+        memcpy(&part_lba, sec + 72, sizeof(part_lba));
+        memcpy(&num_parts, sec + 80, sizeof(num_parts));
+        memcpy(&ent_size, sec + 84, sizeof(ent_size));
+        if (ent_size >= 128 && ent_size <= blk && (blk % ent_size) == 0 && num_parts &&
+            num_parts <= 256) {
+            u32 per_blk = blk / ent_size;
+            u32 ent_blks = (num_parts + per_blk - 1) / per_blk;
+            for (u32 b = 0; b < ent_blks && !found_first; b++) {
+                if (!nvme_read(nsid, part_lba + b, sec))
+                    break;
+                for (u32 i = 0; i < per_blk && b * per_blk + i < num_parts; i++) {
+                    const u8 *e = sec + i * ent_size;
+                    u64 tlo = 0, thi = 0, first = 0, last = 0;
+                    memcpy(&tlo, e, 8);
+                    memcpy(&thi, e + 8, 8);
+                    memcpy(&first, e + 32, 8);
+                    memcpy(&last, e + 40, 8);
+                    if ((!tlo && !thi) || !first || last < first)
+                        continue;
+                    if (last - first + 1 <= J715_STG2_OFFSET_BLKS + 2)
+                        continue;
+                    if (nvme_read(nsid, first + J715_STG2_OFFSET_BLKS, hdr) &&
+                        memcmp(hdr, "J715STG2", 8) == 0) {
+                        found_first = first;
+                        found_last = last;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!found_first) {
+        nvme_shutdown();
+        free(sec);
+        free(hdr);
+        free(bounce);
+        dxe_finish("FAIL (Stage-1: J715STG2 not found on NVMe)", false);
+    }
+
+    u32 stg2_size = 0;
+    memcpy(&stg2_size, hdr + 8, sizeof(stg2_size));
+    u64 max_avail = (found_last - (found_first + J715_STG2_OFFSET_BLKS)) * (u64)blk;
+    if (!stg2_size || stg2_size > J715_STG2_MAX_BYTES || stg2_size > max_avail) {
+        nvme_shutdown();
+        free(sec);
+        free(hdr);
+        free(bounce);
+        dxe_finish("FAIL (Stage-1: invalid J715STG2 size)", false);
+    }
+
+    u8 *stg2_buf = memalign(SZ_16K, ALIGN_UP(stg2_size, SZ_16K));
+    if (!stg2_buf) {
+        nvme_shutdown();
+        free(sec);
+        free(hdr);
+        free(bounce);
+        dxe_finish("FAIL (Stage-1: Stage-2 alloc)", false);
+    }
+
+    u64 data_lba = found_first + J715_STG2_OFFSET_BLKS + 1;
+    u64 total_blks = (stg2_size + blk - 1) / blk;
+    printf("J715 STAGE-1: reading %u KiB Stage-2 at LBA %lu...\n", stg2_size >> 10, data_lba);
+    u64 done = 0;
+    while (done < total_blks) {
+        u32 chunk = (u32)((total_blks - done > NVME_MAX_READ_BLOCKS) ? NVME_MAX_READ_BLOCKS
+                                                                     : (total_blks - done));
+        if (!nvme_read_blocks(nsid, data_lba + done, bounce, chunk)) {
+            nvme_shutdown();
+            free(stg2_buf);
+            free(sec);
+            free(hdr);
+            free(bounce);
+            dxe_finish("FAIL (Stage-1: NVMe read error)", false);
+        }
+        u64 copy_bytes = (u64)chunk * blk;
+        u64 off = done * blk;
+        if (off + copy_bytes > stg2_size)
+            copy_bytes = stg2_size - off;
+        memcpy(stg2_buf + off, bounce, copy_bytes);
+        done += chunk;
+    }
+
+    nvme_shutdown();
+    free(sec);
+    free(hdr);
+    free(bounce);
+
+    printf("J715 STAGE-1: chainloading Stage-2 (%u bytes)...\n", stg2_size);
+    char *vars[1] = {sart_var};
+    if (chainload_image(stg2_buf, stg2_size, sart_var ? vars : NULL, sart_var ? 1 : 0) < 0)
+        dxe_finish("FAIL (Stage-1: chainload_image refused)", false);
+    return true;
 }
 
 static bool load_winpe_from_nvme(u8 *dst, u64 max_bytes, u64 *out_size)
@@ -690,7 +861,7 @@ static const char *dxe_phase(void)
     return "mu";
 }
 
-static void dxe_overlay_breadcrumbs(void)
+static __attribute__((unused)) void dxe_overlay_breadcrumbs(void)
 {
     char line[200];
     size_t n = snprintf(line, sizeof(line), "EL2 crumbs");
@@ -726,11 +897,29 @@ void hv_j715_mu_dxe_smoke_overlay(u64 cpu_mask, int exit_reason)
 
     char line[200];
     snprintf(line, sizeof(line),
-             "AURA LIVE t=%lus/%us %s %s kpmu=%lu kexc=%lu cpus=0x%lx exit=%d%s", s,
-             dxe_deadline_seconds(), dxe_phase(), where, emulated, forwarded, cpu_mask,
-             exit_reason, dxe_deadline_hit ? " DEADLINE" : "");
+             "AURA LIVE t=%lus/%us %s %s kpmu=%lu kexc=%lu ahci=%lu cpus=0x%lx exit=%d%s", s,
+             dxe_deadline_seconds(), dxe_phase(), where, emulated, forwarded,
+#ifdef J715_MU_DXE_SMOKE_HOST_TEST
+             0UL,
+#else
+             hv_ahci_commands(),
+#endif
+             cpu_mask, exit_reason, dxe_deadline_hit ? " DEADLINE" : "");
     fb_overlay_text(1, line);
-    dxe_overlay_breadcrumbs();
+    {
+        extern u64 hv_j715_mtp_irq_count;
+        extern bool hv_vgic3_spi_enabled(u32 intid);
+        struct hv_windows_mtp_diag_info mtp_info;
+        hv_windows_mtp_diag(&mtp_info);
+        char mline[200];
+        snprintf(mline, sizeof(mline),
+                 "MTP rdy=%d fail=%d rx=%u mask=0x%x flag=0x%x s991=%d aen=%d i1093=%lu polls=%lu",
+                 (int)mtp_info.ready, (int)mtp_info.failed, mtp_info.rx_count, mtp_info.irq_mask,
+                 mtp_info.irq_flag, (int)hv_vgic3_spi_enabled(991), (int)aic_is_enabled(),
+                 (unsigned long)__atomic_load_n(&hv_j715_mtp_irq_count, __ATOMIC_RELAXED),
+                 (unsigned long)mtp_info.polls);
+        fb_overlay_text(0, mline);
+    }
 }
 
 void hv_j715_mu_dxe_smoke_overlay_step(const char *step, int cpu)
@@ -1060,6 +1249,10 @@ void hv_j715_mu_dxe_smoke_run(void)
     u64 hv_flags = 0;
     bool fb_shadow = false;
 #ifndef J715_MU_DXE_SMOKE_HOST_TEST
+#ifdef AURA_J715_MTP
+    if (winpe)
+        hv_flags |= HV_WINDOWS_MTP;
+#endif
     if (winpe && (cur_boot_args.video.depth & 0xff) == 30) {
         hv_flags |= HV_WINDOWS_FB_SHADOW;
         fb_shadow = true;
@@ -1067,14 +1260,8 @@ void hv_j715_mu_dxe_smoke_run(void)
     if (winpe)
         wdt_arm_seconds(DXE_WINPE_DEADLINE_SECONDS + 35);
 #endif
-    if (hv_windows_configure(hv_flags) < 0 || hv_init() < 0)
-        dxe_finish("FAIL (hypervisor initialization)", false);
-
     u64 high = heapblock_high_water();
     u64 limit = heapblock_limit();
-    if (high > DXE_GUEST_BASE - DXE_PT_SLACK || (limit && limit < high + DXE_PT_SLACK))
-        dxe_finish("FAIL (no room for guest)", false);
-
     u64 fb_base = 0, fb_size = 0;
     if (cur_boot_args.video.base && cur_boot_args.video.stride && cur_boot_args.video.height &&
         cur_boot_args.video.stride <= (1ULL << 20) && cur_boot_args.video.height <= (1ULL << 20)) {
@@ -1094,9 +1281,22 @@ void hv_j715_mu_dxe_smoke_run(void)
         dxe_finish(msg, false);
     }
 
-    /* Aura's heap and Stage-2 tables stay strictly below the guest window. */
-    if (!limit || limit > DXE_GUEST_BASE)
-        heapblock_set_limit((void *)(uintptr_t)DXE_GUEST_BASE);
+    u64 heap_end = DXE_GUEST_BASE;
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+    if (hv_flags & HV_WINDOWS_MTP) {
+        if (window_is_reserved(HV_MTP_J715_STAGE_PA, HV_MTP_RESERVE_SIZE, fb_base, fb_size,
+                               &hit_base, &hit_size))
+            dxe_finish("FAIL (MTP staging overlaps reserved memory)", false);
+        heap_end = HV_MTP_J715_STAGE_PA;
+    }
+#endif
+    if (high > heap_end - DXE_PT_SLACK || (limit && limit < high + DXE_PT_SLACK))
+        dxe_finish("FAIL (no room for guest)", false);
+    /* Keep Aura's heap below both the MTP pool and guest RAM, including during hv_init. */
+    if (!limit || limit > heap_end)
+        heapblock_set_limit((void *)(uintptr_t)heap_end);
+    if (hv_windows_configure(hv_flags) < 0 || hv_init() < 0)
+        dxe_finish("FAIL (hypervisor initialization)", false);
 
     u8 *fd_ptr = DXE_PHYS_PTR(fd_pa);
     u8 *dest_ptr = DXE_PHYS_PTR(DXE_DEST_BA);
@@ -1131,6 +1331,7 @@ void hv_j715_mu_dxe_smoke_run(void)
                (u64)(fd_pa + DXE_FD_RESERVATION), disk_size);
     } else if (nvme_winpe) {
 #ifndef J715_MU_DXE_SMOKE_HOST_TEST
+        j715_adopt_chained_sart(ramdisk, (const u8 *)(uintptr_t)kdata_top);
         u8 *disk_ptr = DXE_PHYS_PTR(fd_pa + DXE_FD_RESERVATION);
         u64 max_rdk = (DXE_GUEST_BASE + dxe_guest_size) - (fd_pa + DXE_FD_RESERVATION);
         if (!load_winpe_from_nvme(disk_ptr, max_rdk, &disk_size))
@@ -1142,6 +1343,17 @@ void hv_j715_mu_dxe_smoke_run(void)
 
     struct boot_args *guest_ba = DXE_PHYS_PTR(src_ba);
     memcpy(DXE_PHYS_PTR(src_adt), adt, adt_size);
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+    if (winpe) {
+        const u32 mtp_disabled = (hv_flags & HV_WINDOWS_MTP) ? 0 : 1;
+        size_t guest_adt_size = adt_size;
+        if (!hv_windows_adt_set_or_insert(DXE_PHYS_PTR(src_adt), &guest_adt_size, DXE_ADT_MAX,
+                                          "/chosen", "aura,windows-mtp-disabled", &mtp_disabled,
+                                          sizeof(mtp_disabled)))
+            dxe_finish("FAIL (publishing MTP handoff)", false);
+        adt_size = guest_adt_size;
+    }
+#endif
     *guest_ba = cur_boot_args;
     guest_ba->phys_base = DXE_GUEST_BASE;
     guest_ba->mem_size = dxe_guest_size;
@@ -1165,6 +1377,61 @@ void hv_j715_mu_dxe_smoke_run(void)
         hv_map_hw(DXE_GUEST_BASE, DXE_GUEST_BASE, dxe_guest_size) < 0 ||
         (!fb_shadow && hv_map_hw(fb_base, fb_base, fb_size) < 0))
         dxe_finish("FAIL (guest mapping)", false);
+
+#ifndef J715_MU_DXE_SMOKE_HOST_TEST
+    if (winpe) {
+        u64 ahci_pa = DXE_GUEST_BASE + dxe_guest_size;
+        u64 ahci_size = 256ULL << 20;
+        u64 ahci_hit_base = 0, ahci_hit_size = 0;
+        if (ram_start + ram_size >= ahci_pa + ahci_size &&
+            !window_is_reserved(ahci_pa, ahci_size, fb_base, fb_size, &ahci_hit_base,
+                                &ahci_hit_size)) {
+            memset(DXE_PHYS_PTR(ahci_pa), 0, ahci_size);
+            dc_civac_range(DXE_PHYS_PTR(ahci_pa), ahci_size);
+            if (hv_ahci_attach_j715_ram(DXE_GUEST_BASE, dxe_guest_size, ahci_pa, ahci_size) < 0)
+                printf("J715 AHCI: attach failed (continuing without AHCI)\n");
+        }
+        /* Wake USB-C PD controllers (hpm0/hpm1 over SPMI) so 5V VBUS turns on. */
+        spmi_dev_t *spmi = spmi_init("/arm-io/nub-spmi-a0");
+        if (spmi) {
+            static const char *const hpms[] = {"/arm-io/nub-spmi-a0/hpm0",
+                                               "/arm-io/nub-spmi-a0/hpm1"};
+            for (size_t i = 0; i < ARRAY_SIZE(hpms); i++) {
+                tps6598x_dev_t *tps = tps6598x_init_spmi(hpms[i], spmi);
+                if (tps) {
+                    int pr = tps6598x_powerup(tps);
+                    printf("J715 USB: %s powerup=%d\n", hpms[i], pr);
+                    free(tps);
+                }
+            }
+            spmi_shutdown(spmi);
+        }
+        /* Power up usb-drd1 (left-rear USB-C) and set dart-usb1 to 1:1 bypass for USBXHCI.SYS. */
+        pmgr_adt_power_enable("/arm-io/dart-usb1");
+        pmgr_adt_power_enable("/arm-io/usb-drd1");
+        int dpath[8];
+        if (adt_path_offset_trace(adt, "/arm-io/dart-usb1", dpath) > 0) {
+            for (int inst = 0; inst < 2; inst++) {
+                u64 dbase = 0, dsz = 0;
+                if (adt_get_reg(adt, dpath, "reg", inst, &dbase, &dsz) == 0 && dbase) {
+                    write32(dbase + 0x1000, 0x6);
+                    write32(dbase + 0x1004, 0x6);
+                    write32(dbase + 0x80, 0); /* TLB flush all */
+                }
+            }
+            printf("J715 USB: dart-usb1 set to bypass mode\n");
+        }
+        int upath[8];
+        u64 ubase = 0, usz = 0;
+        if (adt_path_offset_trace(adt, "/arm-io/usb-drd1", upath) > 0 &&
+            adt_get_reg(adt, upath, "reg", 0, &ubase, &usz) == 0 && ubase) {
+            mask32(ubase + 0xc110, 0x3000, 0x1000); /* DWC3 GCTL PRTCAPDIR = host */
+            mask32(ubase + 0xc200, BIT(6), 0);      /* GUSB2PHYCFG0 clear SUSPHY */
+            mask32(ubase + 0xc2c0, BIT(17), 0);     /* GUSB3PIPECTL0 clear SUSPHY */
+            printf("J715 USB: usb-drd1 0x%lx host mode GCTL=0x%x\n", ubase, read32(ubase + 0xc110));
+        }
+    }
+#endif
 
     int uart_path[8];
     dxe_uart_total = 0;

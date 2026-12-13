@@ -731,8 +731,10 @@ void hv_ahci_guest_entered(void)
         hv_ahci_nvme_guest_entered();
         return;
     }
-    desc->last_exit = 0;
-    desc_state(HV_AHCI_RUNNING);
+    if (desc) {
+        desc->last_exit = 0;
+        desc_state(HV_AHCI_RUNNING);
+    }
 }
 
 void hv_ahci_guest_exited(int status)
@@ -745,9 +747,11 @@ void hv_ahci_guest_exited(int status)
         hv_ahci_report();
         return;
     }
-    desc->last_exit = status;
-    desc->alive_cntpct = mrs(CNTPCT_EL0);
-    desc_seal();
+    if (desc) {
+        desc->last_exit = status;
+        desc->alive_cntpct = mrs(CNTPCT_EL0);
+        desc_seal();
+    }
     hv_ahci_report();
 }
 
@@ -770,7 +774,7 @@ void hv_ahci_report(void)
     report_next = now + 10 * mrs(CNTFRQ_EL0);
     if (nvme_mode)
         hv_ahci_nvme_report(exited);
-    if (entered && !exited && !nvme_mode) {
+    if (entered && !exited && !nvme_mode && desc) {
         /* The store's heartbeat (see alive_cntpct): this session still owns it. */
         desc->alive_cntpct = now;
         desc_seal();
@@ -789,6 +793,43 @@ void hv_ahci_report(void)
 u64 hv_ahci_commands(void)
 {
     return __atomic_load_n(&model.stats.commands, __ATOMIC_RELAXED);
+}
+
+int hv_ahci_attach_j715_ram(u64 guest_lo, u64 guest_size, u64 backing_pa, u64 backing_bytes)
+{
+    if (attached || entered || !guest_size || backing_bytes < HV_AHCI_MIN_DISK ||
+        (backing_bytes & (AHCI_MODEL_SECTOR - 1)))
+        return -1;
+    ahci_enabled = true;
+    ram_lo = guest_lo;
+    ram_hi = guest_lo + guest_size;
+    store_base = backing_pa;
+    disk_bytes = backing_bytes;
+    desc = NULL;
+    nvme_mode = false;
+    env = (struct ahci_env){.guest_span = env_span,
+                            .read = env_read,
+                            .write = env_write,
+                            .flush = env_flush,
+                            .irq_level = env_irq,
+                            .log = env_log,
+                            .opaque = NULL,
+                            .sectors = backing_bytes / AHCI_MODEL_SECTOR,
+                            .command = env_command,
+                            .phys_log2 = 3,
+                            .read_only = false,
+                            .serial = "AURA-J715-AHCI000001",
+                            .firmware = "D1.0",
+                            .model_name = "Aura J715 AHCI disk"};
+    ahci_model_init(&model, &env);
+    if (hv_map_hook(HV_AHCI_ABAR, hv_ahci_mmio, HV_AHCI_ABAR_SIZE) < 0) {
+        ahci_enabled = false;
+        return -1;
+    }
+    attached = true;
+    printf("HV: J715 AHCI: attached %lu MiB RAM disk at 0x%lx; ABAR 0x%lx hooked, SPI %u\n",
+           backing_bytes >> 20, backing_pa, HV_AHCI_ABAR, HV_AHCI_INTID);
+    return 0;
 }
 
 /* ---- the fatal report (hv_fatal.h) ------------------------------------------------------- */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Based on public aurora-silicon/m1n1 src/mtp_handoff.c at
- * 69534d4899e20108d2c7a085565a7097509fa17f. J813-only, explicit and one-shot.
+ * 69534d4899e20108d2c7a085565a7097509fa17f. Explicit and one-shot.
  * Windows owns DockChannel; Aura retains only the RTKit mailbox and DART.
  */
 #include "mtp_handoff.h"
@@ -24,7 +24,7 @@
 #define DOCK_PATH        "/arm-io/dockchannel-mtp"
 #define MTP_STAGE_DVA    0x1800000ULL
 #define MTP_STAGE_SIZE   0x100000ULL
-#define MTP_RESERVE_SIZE 0x200000ULL
+#define MTP_RESERVE_SIZE HV_MTP_RESERVE_SIZE
 #define MTP_TIMEOUT      (3 * USEC_PER_SEC)
 #define DART_PROTECT     0x200
 #define DART_ENABLE      0xc00
@@ -62,6 +62,26 @@ struct mtp_board_profile {
 };
 
 static const struct mtp_board_profile mtp_boards[] = {
+    {
+        .name = "J715",
+        .model = "Mac16,13",
+        .model_len = sizeof("Mac16,13"),
+        .chip_id = T8132,
+        .board_id = 0x2e,
+        .dart_sid = 0,
+        .stage_pa = HV_MTP_J715_STAGE_PA,
+        .sram_base = 0x394c00000ULL,
+        .sram_size = 0x100000ULL,
+        .dock_irq = 0x394b14000ULL,
+        .dock_cfg = 0x394b30000ULL,
+        .dock_data = 0x394b34000ULL,
+        .dart_base = 0x394800000ULL,
+        .dart_size = 0xc000,
+        .dapf_base = 0x394810000ULL,
+        .dapf_size = 0x4000,
+        .mtp_base = 0x394600000ULL,
+        .mtp_size = 0x88000,
+    },
     {
         .name = "J813",
         .model = "Mac17,3",
@@ -403,7 +423,9 @@ bool hv_windows_mtp_prepare(void)
     }
     mtp.owned = true;
     printf("mtp-handoff: phase4 DAPF and DART setup\n");
-    if (dapf_init(DART_PATH, 1) < 0 || !power(DART_PATH) || exc_count != before)
+    int dapf_status = b->chip_id == T8132 ? dapf_init_t8132_halted(DART_PATH, 1)
+                                          : dapf_init(DART_PATH, 1);
+    if (dapf_status < 0 || !power(DART_PATH) || exc_count != before)
         goto fail;
     mtp.dart = dart_init_adt(DART_PATH, 0, sid, false);
     if (!mtp.dart || dart_is_locked(mtp.dart) || exc_count != before ||
@@ -482,6 +504,8 @@ fail:
     return false;
 }
 
+static u64 mtp_poll_count;
+
 void hv_windows_mtp_poll(void)
 {
     if (!__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) || !mtp.rtkit)
@@ -493,12 +517,26 @@ void hv_windows_mtp_poll(void)
         return;
     if (now >= __atomic_load_n(&mtp.next_poll, __ATOMIC_RELAXED)) {
         __atomic_store_n(&mtp.next_poll, now + mrs(CNTFRQ_EL0) / 100, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&mtp_poll_count, 1, __ATOMIC_RELAXED);
         if (rtkit_service_quiet(mtp.rtkit, 4) < 0) {
             __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);
         }
     }
     __atomic_store_n(&mtp.busy, 0, __ATOMIC_RELEASE);
+}
+
+void hv_windows_mtp_diag(struct hv_windows_mtp_diag_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->ready = __atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE);
+    out->failed = __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE);
+    out->polls = __atomic_load_n(&mtp_poll_count, __ATOMIC_RELAXED);
+    if (out->ready && mtp.board) {
+        out->rx_count = read32(mtp.board->dock_data + 0x2c);
+        out->irq_mask = read32(mtp.board->dock_irq + 0x0);
+        out->irq_flag = read32(mtp.board->dock_irq + 0x4);
+    }
 }
 
 void hv_windows_mtp_report(void)

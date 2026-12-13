@@ -3129,6 +3129,8 @@ void hv_exc_sync(struct exc_info *ctx)
     hv_wdt_breadcrumb('s');
 }
 
+u64 hv_j715_mtp_irq_count = 0;
+
 void hv_exc_irq(struct exc_info *ctx)
 {
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -3246,6 +3248,8 @@ void hv_exc_irq(struct exc_info *ctx)
     u32 reason = aic_ack();
     u32 irq = FIELD_GET(AIC_EVENT_NUM, reason);
     int type = FIELD_GET(AIC_EVENT_TYPE, reason);
+    if (type == AIC_EVENT_TYPE_HW && irq == 1093)
+        __atomic_add_fetch(&hv_j715_mtp_irq_count, 1, __ATOMIC_RELAXED);
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*

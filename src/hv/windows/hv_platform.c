@@ -188,13 +188,27 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * T8132 (M4, J715).  Same as the generic default except for the
+         * T8132 (M4). Same as the generic default except for the
          * stray-vtimer quiesce: exception_initialize() leaves CNTV_CTL_EL02
          * = ENABLE|IMASK with an expired CVAL, and Mu never programs CNTV,
          * so the native-AIC Mu timer path reflects that expired CNTV into
          * Mu's CNTV software IRQ on every exit (~126k/s on the J715 DXE
          * smoke).  See hv_t8152_quiesce_guest_vtimer().
+         * J715 also supports the board-specific MTP handoff.
          */
+        .chip_id = T8132,
+        .board_id = 0x2e,
+        .name = "T8132 J715",
+        .quiesce_guest_vtimer = true,
+        .soft_gic_cpuif = true,
+        .supports_mtp_handoff = true,
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
         .chip_id = T8132,
         .board_id = 0,
         .name = "T8132",

@@ -379,8 +379,17 @@ static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
     {818, 818},  /* sgx: GPU ASC (< 1020 identity) */
 };
 
+static const struct hv_aic_alias hv_aic_aliases_t8132[] = {
+    {995, 1341}, /* usb-drd1: left-rear USB-C, dwc3 xHCI */
+    {991, 1093}, /* dockchannel-mtp: free GSIV on the J715 ADT */
+};
+
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
 {
+    if (chip_id == T8132) {
+        *count = board_id == 0x2e ? ARRAY_SIZE(hv_aic_aliases_t8132) : 1;
+        return hv_aic_aliases_t8132;
+    }
     /*
      * Runtime-gated, not compile-time: the same m1n1 binary is chainloaded
      * onto other targets, and an alias is only ever correct for the SoC whose

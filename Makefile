@@ -140,6 +140,12 @@ $(error J715_MU_DXE_SMOKE=1 requires a self-contained Stage 1 and excludes the o
 endif
 CFG += AURA_J715_MU_DXE_SMOKE
 endif
+ifeq ($(J715_MTP),1)
+ifneq ($(J715_MU_DXE_SMOKE),1)
+$(error J715_MTP=1 requires J715_MU_DXE_SMOKE=1)
+endif
+CFG += AURA_J715_MTP
+endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
 endif

@@ -24,6 +24,7 @@
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define BIT(x) (1ULL << (x))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define T8132 0x8132
 #define T8142 0x8142
 #define SZ_16K 16384
 #define SZ_32M (32ULL << 20)
@@ -48,6 +49,7 @@ static iova_domain_t iova_obj; static rtkit_dev_t rtkit_obj;
 static const char *scenario;
 static bool is(const char *name) { return !strcmp(scenario, name); }
 static unsigned reads, writes, starts, stops, maps, grants, polls, power_checks, translations, aborts;
+static unsigned halted_dapf_calls;
 static bool running, mapped, pool, sram, early, cleaned, prepared_power;
 static u64 clock_us;
 static u32 tcr, ttbr, enable, tlbi;
@@ -104,6 +106,11 @@ static void asc_cpu_stop(asc_dev_t *asc) { assert(asc == &asc_obj); ++stops; run
 static int dapf_init(const char *path, int index) {
     assert(!strcmp(path,"/arm-io/dart-mtp") && index == 1);
     return is("dapf") ? -1 : 0;
+}
+static int dapf_init_t8132_halted(const char *path, int index) {
+    assert(!running);
+    ++halted_dapf_calls;
+    return dapf_init(path, index);
 }
 static dart_dev_t *dart_init_adt(const char *path, int index, int sid, bool keep) {
     assert(!strcmp(path,"/arm-io/dart-mtp") && !index && !sid && !keep);
@@ -186,7 +193,12 @@ bool adt_is_compatible(const void *tree, int node, const char *value) {
 const void *adt_getprop(const void *tree, int node, const char *name, u32 *length) {
     (void)tree; static u32 value; static u64 segments[12]; static u64 allocation[2];
     if(length) *length=4;
-    if(node==0 && !strcmp(name,"model")) { if(length) *length=8; return is("model") ? "Mac00,0" : "Mac17,3"; }
+    if(node==0 && !strcmp(name,"model")) {
+        const char *model = is("model") ? "Mac00,0" : chip_id == T8132 ? "Mac16,13" : "Mac17,3";
+        if (length)
+            *length = strlen(model) + 1;
+        return model;
+    }
     if(node==1 && !strcmp(name,"chip-id")) value=chip_id;
     else if(node==1 && !strcmp(name,"board-id")) value=board_id;
     else if(node==4 && !strcmp(name,"reg")) value=is("sid") ? 1 : 0;
@@ -226,6 +238,10 @@ int main(int argc, char **argv) {
     assert(argc==2); scenario=argv[1]; memset(staging,0xaa,sizeof(staging));
     if(is("chip")) chip_id=0x8112;
     if(is("board")) board_id=0x25;
+    if (is("j715-success") || is("j715-wrong-board")) {
+        chip_id = T8132;
+        board_id = is("j715-success") ? 0x2e : 0x2c;
+    }
     if(is("ram-outside")) cur_boot_args.mem_size=0x1000000;
     if(is("adt-overlap")) cur_boot_args.devtree=(void *)0x10020000000ULL;
     if(is("running")) running=true;
@@ -234,10 +250,12 @@ int main(int argc, char **argv) {
     if(is("bypass")) tcr=2;
     if(is("tlbi-busy")) tlbi=BIT(31);
     bool result=hv_windows_mtp_prepare();
+    assert(halted_dapf_calls == (unsigned)is("j715-success"));
     if(is("disabled")) {
         assert(result && !reads && !writes && !maps && !starts);
         hv_windows_mtp_poll(); hv_windows_mtp_report(); assert(hv_windows_mtp_stop());
-    } else if(is("success") || is("runtime-fail") || is("stop-fail") || is("final-map")) {
+    } else if(is("success") || is("j715-success") || is("runtime-fail") || is("stop-fail") ||
+              is("final-map")) {
         assert(result && maps==1 && starts==1 && translations==64 && grants==1 && exc_guard==GUARD_OFF);
         assert(!hv_windows_mtp_prepare());
         if(is("final-map")) assert(!hv_windows_mtp_map_guest());

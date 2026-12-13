@@ -7,6 +7,7 @@
 struct exc_info;
 
 void hv_j715_mu_dxe_smoke_run(void) __attribute__((noreturn));
+bool hv_j715_try_chainload_stage2(void);
 bool hv_j715_mu_dxe_smoke_active(void);
 bool hv_j715_mu_dxe_smoke_winpe_active(void);
 bool hv_j715_mu_dxe_smoke_in_ram(u64 base, u64 size);

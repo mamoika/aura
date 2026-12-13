@@ -133,6 +133,7 @@ _Static_assert(__builtin_offsetof(struct hv_ahci_store_desc, host_note) == 0x200
 /* hv_windows_configure(HV_WINDOWS_T8152_AHCI). */
 void hv_ahci_enable(void);
 bool hv_ahci_enabled(void);
+int hv_ahci_attach_j715_ram(u64 guest_lo, u64 guest_size, u64 backing_pa, u64 backing_bytes);
 
 /* P_HV_WINDOWS_AHCI. Returns the op's value, or HV_AHCI_ERROR with the reason printed. */
 u64 hv_ahci_proxy(u64 op, u64 a1, u64 a2, u64 a3, u64 a4);
